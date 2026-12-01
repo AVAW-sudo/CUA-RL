@@ -12,7 +12,7 @@ import tempfile
 import time
 from urllib.error import URLError
 
-from ais_vm_check import ROOT, HTTP, save
+from ais_vm_check import ROOT, HTTP, save, scratch_root
 
 
 def stop(process, grace_seconds=20):
@@ -45,9 +45,11 @@ def main():
     parser.add_argument('--task-indices', type=Path, help='Serve this subset of the OSWorld research training split')
     parser.add_argument('--eval-split', choices=['dev', 'test'], help='Register held-out RL tasks for evaluation')
     parser.add_argument('--generated-data', type=Path, help='Unpacked generated-task screening batch')
-    parser.add_argument('--concurrency', type=int, choices=range(1, 33), metavar='1..32')
+    parser.add_argument('--concurrency', type=int, choices=range(0, 33), metavar='0..32')
     parser.add_argument('--ready-file', type=Path, help='Publish the controller address after worker registration')
     args = parser.parse_args()
+    if args.concurrency == 0 and args.controller_url:
+        parser.error('--concurrency 0 (controller-only mode) cannot be combined with --controller-url')
     if args.generated_data and (args.rl_worker or args.task_indices is None):
         parser.error('--generated-data requires a screening task list')
     if args.eval_split and (args.rl_worker or args.generated_data or not args.task_indices):
@@ -112,6 +114,11 @@ def main():
         params['concurrency'] = 1
     if args.concurrency is not None:
         params['concurrency'] = args.concurrency
+    if os.getenv('CUA_VM_RAM_GB'):
+        params['vm_ram'] = int(os.environ['CUA_VM_RAM_GB'])
+    if os.getenv('CUA_VM_CPUS'):
+        params['vm_cpu'] = int(os.environ['CUA_VM_CPUS'])
+    controller_only = params['concurrency'] == 0
     params.pop('warm_reset_report', None)
     env = os.environ.copy()
     paths = [str(ROOT / 'scripts'), str(source / 'scalecua_rl/worker/src'),
@@ -128,11 +135,11 @@ def main():
     binary = cached / 'bin/agentrl-controller' if cached else ROOT / 'runs/bin/agentrl-controller'
     try:
         with ExitStack() as stack:
-            scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='cua-worker-')))
-            if mixed:
+            scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='cua-worker-', dir=scratch_root('vm'))))
+            if mixed and not controller_only:
                 from ais_reviewed_tasks import mixed_worker_data
                 data = mixed_worker_data(scratch / 'reviewed', data, groups, approved)
-            if os.getenv('CUA_FRONTIER_WARM_GUEST') == '1':
+            if not controller_only and os.getenv('CUA_FRONTIER_WARM_GUEST') == '1':
                 from ais_vm_check import build_sft_template
                 from ais_verifier import prepare_guest_verifier
                 from qemu_runtime import require_kvm
@@ -143,14 +150,15 @@ def main():
                 except RuntimeError:
                     template = scratch / 'guest-template'
                     template.mkdir()
-                    build_sft_template(base, template, run, prepare_guest=prepare_guest_verifier)
+                    build_sft_template(base, template, run, prepare_guest=prepare_guest_verifier,
+                                       cpus=params['vm_cpu'], ram=params['vm_ram'] * 1024)
                     env['CUA_RL_VM_TEMPLATE'] = str(template)
                 status['image'] = str(base)
                 status['warm_restore'] = 'CUA_RL_VM_TEMPLATE' in env
             task_cache = os.getenv('CUA_TASK_CACHE')
             fixture_bundle = 'ais-sft-osworld-inputs' if args.task_indices else 'ais-pilot-fixtures'
             fixture_manifest = ROOT.parent.parent / 'ENV/cache' / fixture_bundle / 'manifest.json'
-            if not task_cache and fixture_manifest.is_file():
+            if not controller_only and not task_cache and fixture_manifest.is_file():
                 fixtures, status['setup_assets_cache'] = stage_runtime(fixture_manifest, 'fixtures')
                 task_cache = str(fixtures / 'tasks')
             params.update(images_dir=str(base.parent), ais_image=str(base), ais_audit=str(run / 'vms'),
@@ -163,25 +171,30 @@ def main():
             # together so they are distinct, immediately before starting the servers.
             with ExitStack() as reservations:
                 ports = []
-                for port in ([args.worker_port] if args.controller_url else [args.port, args.worker_port]):
+                needed_ports = ([args.port] if controller_only
+                                else [args.worker_port] if args.controller_url
+                                else [args.port, args.worker_port])
+                for port in needed_ports:
                     sock = reservations.enter_context(socket.socket())
                     sock.bind((args.host, port))
                     ports.append(sock.getsockname()[1])
             args.worker_port = ports[-1]
             api = args.controller_url or f'http://{args.advertise_host}:{ports[0]}/api'
-            worker_url = f'http://{args.advertise_host}:{args.worker_port}/api'
-            status.update(controller=api, worker=worker_url)
+            worker_url = None if controller_only else f'http://{args.advertise_host}:{args.worker_port}/api'
+            status.update(controller=api, worker=worker_url, vm_ram_gb=params['vm_ram'], vm_cpus=params['vm_cpu'])
             save(run / 'status.json', status)
             controller = [str(binary), 'controller', '--host', args.host, '--port', str(ports[0]),
                           '--dashboard=false', '--long-timeout']
             if args.rl_worker or args.task_indices:
                 controller += ['--start-timeout', f"{params['first_observation_timeout'] + 30}s"]
-            worker = [worker_python, *(['-S'] if worker_site else []), '-m', 'agentrl.worker', '-c', str(cfg), '--controller', api,
-                      '--host', args.host, '--port', str(args.worker_port), '--self',
-                      worker_url, 'osworld-pilot']
             children = []
             services = [] if args.controller_url else [('controller', controller)]
-            for name, cmd in [*services, ('worker', worker)]:
+            if not controller_only:
+                worker = [worker_python, *(['-S'] if worker_site else []), '-m', 'agentrl.worker', '-c', str(cfg),
+                          '--controller', api, '--host', args.host, '--port', str(args.worker_port), '--self',
+                          worker_url, 'osworld-pilot']
+                services.append(('worker', worker))
+            for name, cmd in services:
                 log = stack.enter_context((run / f'{name}.log').open('wb'))
                 child = subprocess.Popen(cmd, env=env, cwd=source / 'osworld_eval', stdout=log,
                                          stderr=subprocess.STDOUT, start_new_session=True)
@@ -191,19 +204,25 @@ def main():
             while all(p.poll() is None for p in children):
                 if status['status'] == 'starting':
                     try:
-                        with HTTP.open(api + '/get_indices?name=osworld-pilot', timeout=4) as response:
-                            indices = json.load(response)
                         with HTTP.open(api + '/list_workers', timeout=4) as response:
-                            workers = json.load(response).get('osworld-pilot', {}).get('workers', {})
-                        registered = any(w['address'].rstrip('/') == worker_url and w['status'] == 'ALIVE'
-                                         and not w['stale'] and w['capacity'] == params['concurrency']
-                                         for w in workers.values())
-                        if registered and isinstance(indices, list) and {str(i) for i in indices if i != -1} == expected:
+                            workers_payload = json.load(response)
+                        if controller_only:
+                            ready_ok = isinstance(workers_payload, dict)
+                        else:
+                            with HTTP.open(api + '/get_indices?name=osworld-pilot', timeout=4) as response:
+                                indices = json.load(response)
+                            workers = workers_payload.get('osworld-pilot', {}).get('workers', {})
+                            registered = any(w['address'].rstrip('/') == worker_url and w['status'] == 'ALIVE'
+                                             and not w['stale'] and w['capacity'] == params['concurrency']
+                                             for w in workers.values())
+                            ready_ok = registered and isinstance(indices, list) and {str(i) for i in indices if i != -1} == expected
+                        if ready_ok:
                             status.update(status='ready', pilot_tasks=len(expected))
                             save(run / 'status.json', status)
                             if args.ready_file:
                                 save(args.ready_file, status)
-                            print(f'Pilot worker ready: {api}, {len(expected)} tasks', flush=True)
+                            mode_label = 'controller-only (0 local VMs)' if controller_only else f'{params["concurrency"]} slots'
+                            print(f'Pilot worker ready: {api}, {mode_label}, {len(expected)} tasks', flush=True)
                             if args.rl_worker:
                                 print(f'CUA_CONTROLLER_URL={api}', flush=True)
                     except (URLError, ValueError, TimeoutError):

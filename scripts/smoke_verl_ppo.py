@@ -68,11 +68,11 @@ def desktop_fixture(turns=1):
     return ThreadingHTTPServer(('127.0.0.1', 0), Controller)
 
 
-def verify_update(run):
+def verify_update(run, has_critic=True):
     import torch
     from safetensors import safe_open
     step = run / 'checkpoints/global_step_1'
-    actor = final_actor(step, 1)
+    actor = final_actor(step, 1, has_critic=has_critic)
     with safe_open(str(run / 'model/model.safetensors'), framework='pt') as before, \
             safe_open(str(actor / 'model.safetensors'), framework='pt') as after:
         key = 'model.language_model.layers.0.self_attn.q_proj.weight'
@@ -85,26 +85,29 @@ def verify_update(run):
 def main():
     import ray
     from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
-    from verl_osworld_trainer import OSWorldTaskRunner, OSWorldTurnTaskRunner
+    from verl_osworld_trainer import OSWorldGrpoTaskRunner, OSWorldTaskRunner, OSWorldTurnTaskRunner
     import yaml
 
     parser = argparse.ArgumentParser()
-    parser.add_argument('--turn-ppo', action='store_true')
-    turn_ppo = parser.parse_args().turn_ppo
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--turn-ppo', action='store_true')
+    mode.add_argument('--grpo', action='store_true')
+    parsed = parser.parse_args()
+    algo = 'turn-ppo' if parsed.turn_ppo else 'grpo' if parsed.grpo else 'ppo'
 
     run = Path(tempfile.mkdtemp(prefix='cua-verl-smoke-'))
-    print(f'Native verl smoke artifacts | {run}', flush=True)
+    print(f'Native verl {algo} smoke artifacts | {run}', flush=True)
     tiny_checkpoint(ROOT.parents[1] / 'MODEL/THUDM-ScaleCUA-qwen3-vl-osworld-sft', run / 'model')
-    with desktop_fixture(2 if turn_ppo else 1) as controller:
+    with desktop_fixture(2 if algo in ('turn-ppo', 'grpo') else 1) as controller:
         threading.Thread(target=controller.serve_forever, daemon=True).start()
         try:
             endpoint = f'http://127.0.0.1:{controller.server_port}/api'
-            cfg = compose_config(['task0', 'task1'], run, run / 'model', endpoint, 1, 1, 1, True, turn_ppo=turn_ppo)
+            cfg = compose_config(['task0', 'task1'], run, run / 'model', endpoint, 1, 1, 1, True, algorithm=algo)
             cfg.trainer.logger = ['console']
             cfg.data.max_prompt_length, cfg.data.max_response_length = 256, 24
             rollout = cfg.actor_rollout_ref.rollout
-            rollout.n, rollout.max_model_len, rollout.max_num_batched_tokens = 1, 280, 256
-            if turn_ppo:
+            rollout.n, rollout.max_model_len, rollout.max_num_batched_tokens = (2 if algo == 'grpo' else 1), 280, 256
+            if algo in ('turn-ppo', 'grpo'):
                 cfg.data.max_response_length = 256
                 rollout.max_model_len = 512
                 agent_path = run / 'agent.yaml'
@@ -116,9 +119,14 @@ def main():
             runtime['env_vars'].update(PYTHONPATH=os.environ['PYTHONPATH'], WANDB_MODE='disabled')
             ray.init(address='local', include_dashboard=False, num_cpus=8, _temp_dir=str(run / 'ray'),
                      object_store_memory=750 * 2**20, runtime_env=runtime)
-            runner = OSWorldTurnTaskRunner() if turn_ppo else OSWorldTaskRunner()
+            if algo == 'turn-ppo':
+                runner = OSWorldTurnTaskRunner()
+            elif algo == 'grpo':
+                runner = OSWorldGrpoTaskRunner()
+            else:
+                runner = OSWorldTaskRunner()
             runner.run(cfg)
-            verify_update(run)
+            verify_update(run, has_critic=bool(cfg.critic.enable))
         finally:
             ray.shutdown()
             controller.shutdown()

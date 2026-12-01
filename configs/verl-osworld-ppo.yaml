@@ -1,7 +1,7 @@
-# Merged with verl 0.8.0's ppo_trainer.yaml. One continuous trajectory per desktop.
+# Merged with verl 0.8.0's ppo_trainer.yaml. Supports 50-turn Visual Context Segmentation.
 data:
   train_batch_size: 16
-  max_prompt_length: 4096
+  max_prompt_length: 14336
   max_response_length: 12288
   shuffle: true
   seed: 42
@@ -13,6 +13,7 @@ actor_rollout_ref:
     use_remove_padding: true
   actor:
     strategy: fsdp2
+    freeze_vision_tower: true
     use_kl_loss: true
     kl_loss_type: low_var_kl
     kl_loss_coef: 0.0001
@@ -40,8 +41,8 @@ actor_rollout_ref:
     name: vllm
     tensor_model_parallel_size: 1
     enforce_eager: true
-    max_model_len: 16384
-    max_num_batched_tokens: 2048
+    max_model_len: 28672
+    max_num_batched_tokens: 4096
     max_num_seqs: 4
     gpu_memory_utilization: 0.48
     n: 8

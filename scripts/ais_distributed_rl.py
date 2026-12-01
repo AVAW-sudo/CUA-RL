@@ -14,12 +14,53 @@ from urllib.parse import urlsplit
 
 from ais_desktop_service import stop
 from ais_rank_status import read_rank_status
-from ais_vm_check import ROOT, save
+from ais_vm_check import ROOT, save, scratch_root
 from runtime_env import jit_cache_paths
 
 WORLD = 8
 HEARTBEAT_INTERVAL = 5
 HEARTBEAT_TIMEOUT = 180
+
+
+def desktop_allocation(rank, world=WORLD, env=None):
+    """Assign OSWorld desktop slots per rank; supports offloading Rank 0 (head/driver)."""
+    env = os.environ if env is None else env
+    if not 0 <= rank < world:
+        raise ValueError(f'Invalid rank {rank} for world {world}')
+    total_raw = env.get('CUA_RL_TOTAL_DESKTOPS')
+    rank0_raw = env.get('CUA_RL_RANK0_DESKTOPS')
+    if total_raw:
+        total = int(total_raw)
+        if not 1 <= total <= 256:
+            raise ValueError('CUA_RL_TOTAL_DESKTOPS must be in 1..256')
+        if world == 1:
+            if total > 32:
+                raise ValueError('Single-host desktop concurrency must be in 1..32')
+            return total
+        rank0 = int(rank0_raw) if rank0_raw is not None and rank0_raw != '' else 0
+        if not 0 <= rank0 <= min(32, total):
+            raise ValueError('CUA_RL_RANK0_DESKTOPS must be in 0..min(32, total)')
+        remaining = total - rank0
+        if rank == 0:
+            return rank0
+        base, extra = divmod(remaining, world - 1)
+        slots = base + (1 if rank <= extra else 0)
+        if slots > 32:
+            raise ValueError(f'Per-rank desktop count {slots} exceeds 32')
+        return slots
+    per_rank = int(env.get('CUA_RL_DESKTOPS_PER_RANK', '2'))
+    if not 1 <= per_rank <= 32:
+        raise ValueError('CUA_RL_DESKTOPS_PER_RANK must be in 1..32')
+    if rank == 0 and rank0_raw is not None and rank0_raw != '':
+        rank0 = int(rank0_raw)
+        if not 0 <= rank0 <= 32:
+            raise ValueError('CUA_RL_RANK0_DESKTOPS must be in 0..32')
+        return rank0
+    return per_rank
+
+
+def total_desktop_slots(world=WORLD, env=None):
+    return sum(desktop_allocation(r, world=world, env=env) for r in range(world))
 
 
 class PeerHeartbeats:
@@ -87,9 +128,10 @@ def allocation(receipt):
 
 def ray_command(rank, ip, address, tmp):
     agent_port, client_port, dashboard_port = free_ports(ip, 3)
+    obj_store_gb = max(1, int(os.getenv('CUA_RL_OBJECT_STORE_GB', '4')))
     command = [sys.executable, '-u', '-m', 'ray.scripts.scripts', 'start', '--block',
                '--node-ip-address', ip, '--node-name', f'ais-rank-{rank}',
-               '--num-gpus', '1', '--num-cpus', '8', '--object-store-memory', str(2 * 1024**3),
+               '--num-gpus', '1', '--num-cpus', '8', '--object-store-memory', str(obj_store_gb * 1024**3),
                '--resources', json.dumps({'big_mem': 8, f'ais_rank_{rank}': 1}),
                '--min-worker-port', '0', '--max-worker-port', '0', '--dashboard-agent-listen-port', str(agent_port)]
     if rank == 0:
@@ -183,9 +225,9 @@ def supervise(info, rank, local_dir, args):
     env.pop('PROMETHEUS_MULTIPROC_DIR', None)
     endpoint = env.get('CUA_CONTROLLER_URL')
     if not endpoint:
-        desktops = int(env.get('CUA_RL_DESKTOPS_PER_RANK', '2'))
-        if not 1 <= desktops <= 32:
-            raise ValueError('CUA_RL_DESKTOPS_PER_RANK must be in 1..32')
+        desktops = desktop_allocation(rank, WORLD, env)
+        if total_desktop_slots(WORLD, env) < 1:
+            raise ValueError('At least one desktop slot is required across the cluster')
     own_status = run / f'rank-{rank}.json'
     result = run / 'result.json'
     rank_states = [run / f'rank-{i}.json' for i in range(WORLD)]
@@ -231,7 +273,8 @@ def supervise(info, rank, local_dir, args):
             publish()
             if rank:
                 wait_for('Ray head', (run / 'head.json').is_file, 300)
-            tmp = '/tmp/cua-ray-' + run.name.rsplit('-', 1)[-1]
+            ray_base = scratch_root('ray') or '/tmp'
+            tmp = str(Path(ray_base) / ('cua-ray-' + run.name.rsplit('-', 1)[-1]))
             healthy['ray'] = start(ray_command(rank, ip, info['address'], tmp), node_env)
             if rank == 0:
                 verifier = start([sys.executable, __file__, '--verify', str(run / 'allocation.json')], env)
@@ -244,18 +287,22 @@ def supervise(info, rank, local_dir, args):
             if args != ['--check-only']:
                 if not endpoint:
                     controller = run / 'controller.json'
-                    ready = local_dir / 'desktop.json'
-                    command = ['bash', str(ROOT / 'AIS_ENTRY.txt'), 'rl-desktop', '--concurrency', str(desktops),
-                               '--host', ip, '--advertise-host', ip, '--port', '0', '--worker-port', '0',
-                               '--ready-file', str(ready)]
-                    if rank:
+                    if rank and desktops == 0:
                         registered = wait_for('desktop controller', lambda: read_rank_status(controller, poll=True), 1800)
-                        command += ['--controller-url', registered['url']]
-                    healthy['desktop'] = start(command, dict(env, CUDA_VISIBLE_DEVICES=''), 70)
-                    desktop = wait_for('desktop worker registration', lambda: read_rank_status(ready, poll=True), 1800)
-                    endpoint = desktop['controller']
-                    if rank == 0:
-                        save(controller, {'url': endpoint})
+                        endpoint = registered['url']
+                    else:
+                        ready = local_dir / 'desktop.json'
+                        command = ['bash', str(ROOT / 'AIS_ENTRY.txt'), 'rl-desktop', '--concurrency', str(desktops),
+                                   '--host', ip, '--advertise-host', ip, '--port', '0', '--worker-port', '0',
+                                   '--ready-file', str(ready)]
+                        if rank:
+                            registered = wait_for('desktop controller', lambda: read_rank_status(controller, poll=True), 1800)
+                            command += ['--controller-url', registered['url']]
+                        healthy['desktop'] = start(command, dict(env, CUDA_VISIBLE_DEVICES=''), 70)
+                        desktop = wait_for('desktop worker registration', lambda: read_rank_status(ready, poll=True), 1800)
+                        endpoint = desktop['controller']
+                        if rank == 0:
+                            save(controller, {'url': endpoint})
                 rank_status.update(stage='ready', controller=endpoint)
                 if rank == 0:
                     wait_for('all desktop workers', peers.all_ready, 1900)

@@ -88,31 +88,40 @@ def training_config(root, pilot, algorithm, task_count=None, smoke=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--algorithm', choices=('ppo', 'grpo', 'turn-ppo'), default='grpo')
-    parser.add_argument('--backend', choices=('verl', 'agentrl'), help='PPO defaults to verl. GRPO uses AgentRL.')
+    parser.add_argument('--backend', choices=('verl', 'agentrl'),
+                        help='PPO and Turn-PPO default to verl; GRPO supports agentrl (default) and verl.')
     parser.add_argument('--reviewed', type=Path, default=DEFAULT, help='Published reviewed OSWorld training JSONL')
     parser.add_argument('--plan', action='store_true', help='Validate the dataset and show the budget on CPU')
     budget = parser.add_mutually_exclusive_group()
-    budget.add_argument('--smoke', action='store_true', help='PPO: one real eight-GPU batch of 4 prompts x 4 rollouts')
-    budget.add_argument('--timing-trial', action='store_true', help='Native verl PPO: train for three full-sized batches and save')
+    budget.add_argument('--smoke', action='store_true', help='One real eight-GPU batch of 4 prompts x 4 rollouts')
+    budget.add_argument('--timing-trial', action='store_true', help='Native verl: train for three full-sized batches and save')
     args = parser.parse_args()
     is_ppo = args.algorithm in ('ppo', 'turn-ppo')
     turn_ppo = args.algorithm == 'turn-ppo'
     backend = args.backend or ('verl' if is_ppo else 'agentrl')
-    if turn_ppo:
-        if backend != 'verl':
-            parser.error('Turn-PPO requires the verl backend')
-        # The default plan describes the distributed AIS allocation. A single
-        # eight-GPU host starts one local OSWorld service with all 16 slots.
-        ranks = int(os.getenv('WORLD_SIZE', '8' if args.plan else '1'))
-        if ranks not in (1, 8):
-            parser.error('Turn-PPO needs eight single-GPU ranks or one eight-GPU host')
-        os.environ.update(CUA_RL_DESKTOPS_PER_RANK=str(16 // ranks), WANDB_MODE='online')
-    if args.algorithm == 'grpo' and backend != 'agentrl':
-        parser.error('The SCALE-CUA GRPO baseline uses AgentRL')
-    if args.smoke and not is_ppo:
-        parser.error('--smoke is available for ppo')
+    if turn_ppo and backend != 'verl':
+        parser.error('Turn-PPO requires the verl backend')
+    if args.smoke and not (is_ppo or backend == 'verl'):
+        parser.error('--smoke is available for ppo, turn-ppo, or verl grpo')
     if args.timing_trial and backend != 'verl':
-        parser.error('--timing-trial requires ppo with the verl backend')
+        parser.error('--timing-trial requires the verl backend')
+    ranks = int(os.getenv('WORLD_SIZE', '8' if args.plan else '1'))
+    if ranks not in (1, 8):
+        parser.error('AIS RL jobs require eight single-GPU ranks or one eight-GPU host')
+    # Offload Rank 0 (Ray head + driver + controller) by default on 8-rank AIS jobs so
+    # 16 or 24 desktops do not push the driver node into Ray's host-RAM OOM killer.
+    if ranks == 8:
+        if not os.getenv('CUA_RL_TOTAL_DESKTOPS') and not os.getenv('CUA_RL_DESKTOPS_PER_RANK'):
+            os.environ['CUA_RL_TOTAL_DESKTOPS'] = '16'
+        if os.getenv('CUA_RL_TOTAL_DESKTOPS') and os.getenv('CUA_RL_RANK0_DESKTOPS') is None:
+            os.environ['CUA_RL_RANK0_DESKTOPS'] = '0'
+    elif not os.getenv('CUA_RL_TOTAL_DESKTOPS') and not os.getenv('CUA_RL_DESKTOPS_PER_RANK'):
+        os.environ['CUA_RL_TOTAL_DESKTOPS'] = '16'
+    if turn_ppo or (args.algorithm == 'grpo' and backend == 'verl'):
+        os.environ.setdefault('WANDB_MODE', 'online')
+    if args.algorithm == 'grpo' and backend == 'agentrl':
+        # Fix upstream segment-count bias in AgentRL GRPO unless explicitly disabled.
+        os.environ.setdefault('CUA_GRPO_EPISODE_NORM', '1')
     pilot = json.loads((ROOT / 'configs/original-rl-pilot-pipeline.json').read_text())
     from ais_reviewed_tasks import training_catalogue
     groups, generated = training_catalogue()
@@ -125,11 +134,13 @@ def main():
     if args.plan:
         if backend == 'verl':
             from ais_verl_ppo import plan
-            print(json.dumps(dict(plan(len(rates), args.smoke, timing_trial=args.timing_trial, turn_ppo=turn_ppo),
+            print(json.dumps(dict(plan(len(rates), args.smoke, timing_trial=args.timing_trial,
+                                       algorithm=args.algorithm),
                                   dataset_sha256=hashlib.sha256(source).hexdigest()), indent=2))
             return
         config = training_config(ROOT, pilot, args.algorithm, len(rates), args.smoke)
         print(json.dumps({'model': Path(config['model_path']).name, 'advantage': config['advantage']['adv_estimator'],
+                          'episode_adv_norm': os.getenv('CUA_GRPO_EPISODE_NORM') == '1',
                           'frontier': config['dynamic_sampling']['enabled'], 'prompts_per_step': config['train']['batch_size'],
                           'rollouts_per_prompt': config['train']['n'], 'update_opportunities': config['max_steps'] - 1,
                           'initial_full_credit_rates': dict(sorted(Counter(rates.values()).items())),
@@ -139,7 +150,7 @@ def main():
         return
     if backend == 'verl':
         from ais_verl_ppo import OVERLAY, VERL_SOURCE, recipe
-        recipe(len(rates), args.smoke, timing_trial=args.timing_trial, turn_ppo=turn_ppo)
+        recipe(len(rates), args.smoke, timing_trial=args.timing_trial, algorithm=args.algorithm)
         if not (VERL_SOURCE / 'verl/__init__.py').is_file():
             parser.error('Initialize the verl source with git submodule update --init third_party/verl')
         if not (OVERLAY / 'tensordict/__init__.py').is_file():

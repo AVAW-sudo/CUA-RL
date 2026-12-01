@@ -22,5 +22,5 @@ osworld-pilot:
     cache_dir: /aigc/aigc_research/wangjing/CODE/CUA-RL/runs/pilot-env-cache-worker1
     record_dir: /aigc/aigc_research/wangjing/CODE/CUA-RL/runs/pilot-records-worker1
     vm_cpu: 4
-    vm_ram: 8
+    vm_ram: 4
     warm_reset_report: /aigc/aigc_research/wangjing/CODE/CUA-RL/reports/snapshot-concurrency-worker-1-v2.json

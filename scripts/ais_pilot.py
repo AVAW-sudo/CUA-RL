@@ -99,7 +99,15 @@ def prepare(root):
             errors.append('The distributed GRPO driver must run on AIS rank zero of eight')
         config['num_gpu_per_mach'] = 1
         config['rollout']['tp_size'] = 1
-        config['rollout']['server_args']['mm_processor_cache_gb'] = 2
+        # Adapt H200-sized rollout/actor memory limits to single-GPU A100 80GB ranks.
+        server_args = config['rollout']['server_args']
+        server_args['mm_processor_cache_gb'] = 2
+        server_args['max_model_len'] = min(server_args.get('max_model_len', 32768), 32768)
+        server_args['block_size'] = min(server_args.get('block_size', 32), 32)
+        server_args['gpu_memory_utilization'] = max(server_args.get('gpu_memory_utilization', 0.7), 0.8)
+        config['actor']['max_tokens_per_micro_batch'] = min(
+            config['actor'].get('max_tokens_per_micro_batch', 4096), 4096)
+        config['task']['max_retries'] = max(config['task'].get('max_retries', 1), 3)
     elif world_size != '1':
         errors.append(f'Unsupported allocation WORLD_SIZE={world_size}. Run bash AIS_ENTRY.txt rl on one or eight entries.')
     try:

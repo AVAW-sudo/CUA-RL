@@ -23,6 +23,32 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
             agent = cfg.actor_rollout_ref.rollout.agent
             self.assertIs(load_class_from_fqn(agent.agent_loop_manager_class), OSWorldAgentLoopManager)
             self.assertEqual(agent.num_workers, 8)
+            self.assertTrue(cfg.actor_rollout_ref.actor.freeze_vision_tower)
+            self.assertEqual(cfg.data.max_prompt_length, 14336)
+
+    def test_compose_config_turn_ppo_and_grpo(self):
+        from ais_verl_ppo import compose_config
+        import yaml
+
+        model = ROOT.parents[1] / 'MODEL/THUDM-ScaleCUA-qwen3-vl-osworld-sft'
+        with TemporaryDirectory() as tmp:
+            turn_cfg = compose_config([str(i) for i in range(16)], Path(tmp), model, 'http://localhost', 8, 1, 24, False,
+                                      algorithm='turn-ppo')
+            self.assertEqual(turn_cfg.algorithm.adv_estimator, 'turn_gae')
+            self.assertAlmostEqual(turn_cfg.algorithm.lam, 0.95)
+            self.assertTrue(turn_cfg.critic.enable)
+            agent = yaml.safe_load((Path(tmp) / 'agent.yaml').read_text())[0]
+            self.assertEqual(agent['images_to_keep'], 5)
+            self.assertEqual(agent['min_removal_threshold'], 5)
+            self.assertEqual(agent['concurrency'], 3)
+        with TemporaryDirectory() as tmp:
+            grpo_cfg = compose_config([str(i) for i in range(16)], Path(tmp), model, 'http://localhost', 8, 1, 16, False,
+                                      algorithm='grpo')
+            self.assertFalse(grpo_cfg.critic.enable)
+            self.assertEqual(grpo_cfg.algorithm.adv_estimator, 'episode_grpo')
+            self.assertAlmostEqual(grpo_cfg.actor_rollout_ref.actor.clip_ratio_high, 0.28)
+            self.assertEqual(grpo_cfg.actor_rollout_ref.actor.ppo_epochs, 1)
+            self.assertTrue(grpo_cfg.actor_rollout_ref.actor.freeze_vision_tower)
 
     async def test_dispatch_and_restore_training_rows(self):
         import numpy as np
@@ -143,6 +169,166 @@ class VerlDesktopTests(unittest.IsolatedAsyncioTestCase):
         packed = left_right_2_no_padding(batch)['position_ids']
         expected = torch.cat([positions[i, :, m.bool()] for i, m in enumerate(mask)], dim=-1)
         torch.testing.assert_close(packed.values(), expected)
+
+    async def test_visual_context_segmentation_splits_long_episode_and_lazy_mm(self):
+        import numpy as np
+        import torch
+        from tensordict import TensorDict
+        from verl import DataProto
+        from verl.utils import tensordict_utils as tu
+        from verl.utils.model import extract_multi_modal_inputs
+        from verl_osworld_loop import OSWorldAgentLoop
+        from verl_osworld_trainer import (
+            OSWorldAgentLoopWorker,
+            expand_segments_and_pad,
+            freeze_vision_module,
+            materialize_micro_batch_images,
+        )
+
+        # Configure small image window (keep=2, remove_thresh=2 -> max 4 images/segment) over 6 turns.
+        self.loop.images_to_keep = 2
+        self.loop.min_removal_threshold = 2
+        self.loop.task_kwargs = {'max_rounds': 6}
+        observations = [
+            {'finish': False, 'messages': [self.message('r1-s0.webp', 'tool')]} for _ in range(5)
+        ] + [{'finish': True, 'status': 'completed', 'reward': 1.0}]
+        _, output = await self.run_fixture(observations)
+        self.assertEqual(output.extra_fields['cua_num_segments'], 2)
+        self.assertEqual(output.extra_fields['cua_episode_reward'], 1.0)
+        self.assertEqual(output.extra_fields['cua_episode_turns'], 6)
+        self.assertEqual(output.reward_score, 0.0)
+        self.assertEqual(output.num_turns, 4)
+        self.assertEqual(len(output.multi_modal_data['images']), 4)
+        extras = output.extra_fields['cua_extra_segments']
+        self.assertEqual(len(extras), 1)
+        self.assertEqual(extras[0]['num_turns'], 2)
+        self.assertEqual(extras[0]['reward_score'], 1.0)
+        self.assertEqual(len(extras[0]['image_bytes']), 3)  # 2 kept + 1 new screenshot in seg 1
+
+        # Verify OSWorldAgentLoopWorker strips pixel_values and ships compact _cua_image_bytes.
+        worker = object.__new__(OSWorldAgentLoopWorker)
+        worker.processor = self.processor
+        worker.tokenizer = self.processor.tokenizer
+        worker.mm_processor_kwargs = {}
+        full = torch.tensor([output.prompt_ids + output.response_ids])
+        mm = worker._compute_multi_modal_inputs(output, full)
+        self.assertNotIn('pixel_values', mm)
+        self.assertIn('_cua_image_bytes', mm)
+        self.assertIn('image_grid_thw', mm)
+        self.assertEqual(len(mm['_cua_image_bytes']), 4)
+
+        # Verify lazy materialization on a TensorDict containing both real and empty padding rows.
+        td = TensorDict({'input_ids': torch.zeros(2, 4, dtype=torch.long)}, batch_size=[2])
+        tu.assign_non_tensor_stack(td, 'multi_modal_inputs', [mm, {}])
+        mat = materialize_micro_batch_images(td, self.processor)
+        extracted = extract_multi_modal_inputs(mat.get('multi_modal_inputs', []))
+        self.assertIn('pixel_values', extracted)
+        self.assertNotIn('_cua_image_bytes', extracted)
+        self.assertEqual(len(extracted['image_grid_thw']), 4)
+
+        # Verify freeze_vision_module freezes visual params and prunes them from optimizer.
+        class DummyVLM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.visual = torch.nn.Linear(4, 4)
+                self.lm = torch.nn.Linear(4, 4)
+
+        model = DummyVLM()
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+        frozen = freeze_vision_module(model, opt)
+        self.assertEqual(frozen, 2)
+        self.assertTrue(all(not p.requires_grad for p in model.visual.parameters()))
+        self.assertTrue(all(p.requires_grad for p in model.lm.parameters()))
+        self.assertEqual(len(opt.param_groups[0]['params']), 2)
+
+        # Verify expand_segments_and_pad unpacks extra segments and pads to multiple of pad_multiple.
+        seg1_prompt = torch.zeros(1, 4, dtype=torch.long)
+        seg1_resp = torch.ones(1, 4, dtype=torch.long)
+        seg1_attn = torch.ones(1, 8, dtype=torch.long)
+        seg1_mask = torch.tensor([[1, 1, 0, 0]], dtype=torch.long)
+        seg1_pos = torch.arange(8).view(1, 1, 8).expand(1, 4, 8).clone()
+        extra_packed = [{
+            'prompts': seg1_prompt,
+            'responses': seg1_resp,
+            'input_ids': torch.cat([seg1_prompt, seg1_resp], dim=1),
+            'position_ids': seg1_pos,
+            'response_mask': seg1_mask,
+            'attention_mask': seg1_attn,
+            'rollout_log_probs': torch.zeros(1, 4),
+            'reward_score': 1.0,
+            'multi_modal_inputs': {'_cua_image_bytes': extras[0]['image_bytes'][:1]},
+            'num_turns': 2,
+            'episode_uid': 'ep0',
+            'segment_idx': 1,
+            'num_segments': 2,
+            'is_last_segment': True,
+            'episode_reward': 1.0,
+            'episode_turns': 6,
+        }]
+        base_batch = DataProto.from_dict(
+            tensors={
+                'prompts': torch.zeros(2, 4, dtype=torch.long),
+                'responses': torch.ones(2, 4, dtype=torch.long),
+                'input_ids': torch.ones(2, 8, dtype=torch.long),
+                'position_ids': torch.arange(8).view(1, 1, 8).expand(2, 4, 8).clone(),
+                'response_mask': torch.tensor([[1, 0, 0, 0], [1, 0, 0, 0]], dtype=torch.long),
+                'attention_mask': torch.ones(2, 8, dtype=torch.long),
+                'rollout_log_probs': torch.zeros(2, 4),
+                'rm_scores': torch.tensor([[0., 0., 0., 0.], [0., 0., 0., 0.]]),
+            },
+            non_tensors={
+                'uid': np.array(['g0', 'g0'], dtype=object),
+                'multi_modal_inputs': np.array([{}, {}], dtype=object),
+                '__num_turns__': np.array([4, 1], dtype=np.int32),
+                'cua_episode_uid': np.array(['ep0', 'ep1'], dtype=object),
+                'cua_segment_idx': np.array([0, 0], dtype=np.int32),
+                'cua_num_segments': np.array([2, 1], dtype=np.int32),
+                'cua_is_last_segment': np.array([False, True], dtype=bool),
+                'cua_episode_reward': np.array([1.0, 0.0], dtype=np.float32),
+                'cua_episode_turns': np.array([6, 1], dtype=np.int32),
+                'cua_extra_segments': np.array([extra_packed, None], dtype=object),
+            },
+        )
+        expanded, ep_metrics = expand_segments_and_pad(base_batch, pad_multiple=4, pad_token_id=0)
+        self.assertEqual(len(expanded), 4)
+        self.assertEqual(ep_metrics['cua/episode_reward/mean'], 0.5)
+        self.assertEqual(ep_metrics['cua/padding_rows'], 1)
+        self.assertEqual(expanded.non_tensor_batch['cua_is_padding'].tolist(), [False, False, False, True])
+        self.assertEqual(expanded.batch['rm_scores'][1].sum().item(), 1.0)
+        self.assertEqual(expanded.batch['response_mask'][3].sum().item(), 0)
+        self.assertEqual(expanded.batch['attention_mask'][3].sum().item(), 2)
+
+        # Verify validation postprocess restores episode reward and skips extra segments.
+        val_worker = object.__new__(OSWorldAgentLoopWorker)
+        val_seen = {}
+        async def fake_super_post(self_w, out, validate, **kwargs):
+            val_seen['reward'] = out.reward_score
+            val_seen['has_extra'] = 'cua_extra_segments' in out.extra_fields
+            return SimpleNamespace(multi_modal_data={'images': []}, extra_fields=dict(out.extra_fields))
+
+        with patch('verl_osworld_trainer.AgentLoopWorker._agent_loop_postprocess', fake_super_post):
+            val_out = await val_worker._agent_loop_postprocess(output, validate=True)
+        self.assertEqual(val_seen['reward'], 1.0)
+        self.assertFalse(val_seen['has_extra'])
+        self.assertIsNone(val_out.multi_modal_data)
+        self.assertNotIn('cua_image_bytes', val_out.extra_fields)
+
+    async def test_start_session_with_retry_handles_transient_400(self):
+        import aiohttp
+        from verl_osworld_loop import start_session_with_retry
+
+        err_400 = aiohttp.ClientResponseError(SimpleNamespace(real_url='http://x'), (), status=400, message='busy')
+        err_500 = aiohttp.ClientResponseError(SimpleNamespace(real_url='http://x'), (), status=500, message='boom')
+        with patch('verl_osworld_loop.tasks.openai_chat_start',
+                   AsyncMock(side_effect=[err_400, err_400, {'sid': 'ok'}])) as mock_start, \
+             patch('verl_osworld_loop.asyncio.sleep', AsyncMock()):
+            res = await start_session_with_retry('t0', 'osworld-pilot', 'http://x', {}, max_attempts=5, wait_seconds=0.0)
+            self.assertEqual(res['sid'], 'ok')
+            self.assertEqual(mock_start.await_count, 3)
+        with patch('verl_osworld_loop.tasks.openai_chat_start', AsyncMock(side_effect=err_500)), \
+             patch('verl_osworld_loop.asyncio.sleep', AsyncMock()):
+            with self.assertRaises(aiohttp.ClientResponseError):
+                await start_session_with_retry('t0', 'osworld-pilot', 'http://x', {}, max_attempts=5, wait_seconds=0.0)
 
 
 if __name__ == '__main__':

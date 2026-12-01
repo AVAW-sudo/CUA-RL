@@ -132,6 +132,9 @@ try:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    if not is_ppo and os.getenv('CUA_GRPO_EPISODE_NORM') == '1' and hasattr(module, 'compute_advantage'):
+        from episode_grpo import wrap_agentrl_episode_grpo
+        module.compute_advantage = wrap_agentrl_episode_grpo(module.compute_advantage)
     module.main(config)
     logs = list(Path(config['metrics_log_dir']).glob('*/' + config['run_name'] + '/train_metrics.jsonl'))
     rows = [json.loads(line) for log in logs for line in log.read_text().splitlines() if line.strip()]

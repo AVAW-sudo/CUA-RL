@@ -32,6 +32,52 @@ def save(path, value):
     tmp.replace(path)
 
 
+def _mount_fstype(path):
+    """Return the Linux mount filesystem type for path, or None if unavailable."""
+    mounts = Path('/proc/mounts')
+    if not mounts.is_file():
+        return None
+    target = str(Path(path).resolve())
+    best_mount, best_type = '', None
+    try:
+        for line in mounts.read_text().splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mount, fstype = parts[1], parts[2]
+            if target == mount or target.startswith(mount.rstrip('/') + '/') or mount == '/':
+                if len(mount) > len(best_mount):
+                    best_mount, best_type = mount, fstype
+    except OSError:
+        return None
+    return best_type
+
+
+def scratch_root(purpose='vm'):
+    """Choose a scratch directory, avoiding tmpfs when a non-tmpfs local disk is available."""
+    override = os.getenv('CUA_SCRATCH_DIR')
+    if override:
+        path = Path(override).expanduser().resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+    tmp_type = _mount_fstype('/tmp')
+    if tmp_type == 'tmpfs':
+        for candidate in (Path('/var/tmp'), Path('/local_ssd'), Path('/scratch'), ROOT / 'runs/scratch'):
+            try:
+                if candidate == ROOT / 'runs/scratch':
+                    candidate.mkdir(parents=True, exist_ok=True)
+                if candidate.is_dir() and os.access(candidate, os.W_OK):
+                    ctype = _mount_fstype(candidate)
+                    if ctype != 'tmpfs':
+                        # Ray UNIX sockets have a ~107-byte path limit; avoid very long paths for Ray.
+                        if purpose == 'ray' and len(str(candidate)) > 55:
+                            continue
+                        return str(candidate)
+            except OSError:
+                continue
+    return None
+
+
 class Qemu:
     def __init__(self, prefix):
         self.env = os.environ.copy()
@@ -272,7 +318,7 @@ def snapshot(vm, marker):
     return {'file_restored': True, 'guest_clock_skew_s': round(time.time() - restored[1], 2)}
 
 
-def build_sft_template(image, local, evidence, test_gui=False, prepare_guest=None):
+def build_sft_template(image, local, evidence, test_gui=False, prepare_guest=None, cpus=4, ram=8192):
     """Snapshot a ready guest before any task setup. Each episode boots an independent writable copy."""
     started = time.monotonic()
     logs = evidence / 'template'
@@ -284,7 +330,7 @@ def build_sft_template(image, local, evidence, test_gui=False, prepare_guest=Non
     try:
         for index in range(2):
             vm = VM(tools, local, logs, index)
-            vm.start(image, 'tcg', 4, 8192, worker_address='127.0.0.1')
+            vm.start(image, 'tcg', cpus, ram, worker_address='127.0.0.1')
             try:
                 vm.wait_desktop(600, 'clean.png')
                 attempts.append('ready')
@@ -317,7 +363,7 @@ def build_sft_template(image, local, evidence, test_gui=False, prepare_guest=Non
     disk = local / 'clean.qcow2'
     (vm.work / 'disk.qcow2').rename(disk)
     disk.chmod(0o400)
-    record = {'machine': [str(image.resolve()), 'tcg', 4, 8192], 'baseline': vm.token,
+    record = {'machine': [str(image.resolve()), 'tcg', cpus, ram], 'baseline': vm.token,
               'build_seconds': time.monotonic() - started - checked_seconds, 'test_seconds': checked_seconds,
               'allocated_bytes': disk.stat().st_blocks * 512}
     save(local / 'template.json', record)

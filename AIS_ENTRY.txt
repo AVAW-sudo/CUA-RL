@@ -30,16 +30,18 @@
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt run
 # 复核使用 CPU。传入正在跑的 screen-expand 作业号，会等待该作业收尾，再核验本轮和历史评分。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt screen-review 23560412
-# 原版 SCALE-CUA GRPO，8 个单卡 rank 共用一条 Entry。默认用 12 月 1 日发布的 195 道已核题（主练 67 道）。
+# 原版 SCALE-CUA GRPO（AgentRL，默认启用按 episode 归一化；加 --backend verl 可与 Turn-PPO 同后端对齐）。
 # 每步 16 个 prompt，各采 8 次，首轮 25 次更新机会。加 --plan 可在 CPU 核对题数和预算。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo
-# Turn-PPO 正式训练：8 个单卡 rank，16 个桌面，195 道正式题，W&B 在线记录。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo --backend verl
+# Turn-PPO 正式训练：8 个单卡 rank，Rank 0 仅跑 controller/driver，Rank 1–7 承载桌面（默认 16 路，可设 CUA_RL_TOTAL_DESKTOPS=24）。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt turn-ppo
+# env CUA_RL_TOTAL_DESKTOPS=24 bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt turn-ppo
 # PPO 默认使用 verl 的 RayPPOTrainer，16 个 prompt 各采 8 次。原轻量 critic 版本使用 ppo --backend agentrl。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt ppo
-# ppo --smoke 使用真实桌面跑一批 4×4；ppo --plan 仅打印正式预算。
-# 原生 PPO 24 路测速：8 个单卡 rank 共用下面这行，3 个正式批次（16 题 × 8 次）后保存并结束。
-# env CUA_RL_DESKTOPS_PER_RANK=3 bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt ppo --timing-trial
+# ppo --smoke / turn-ppo --smoke / grpo --backend verl --smoke 使用真实桌面跑一批 4×4；--plan 仅打印正式预算。
+# 原生 verl 24 路测速：8 个单卡 rank 共用下面这行，Rank 0 零桌面，3 个正式批次（16 题 × 8 次）后保存并结束。
+# env CUA_RL_TOTAL_DESKTOPS=24 bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt ppo --timing-trial
 # 八卡评测同一 checkpoint，分别汇总 OSWorld、ScienceBoard、dev 和 test。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt bench --training-job 训练作业号
 # 单评 dev 可加 --benchmark dev。CPU 预览用 bench --plan。

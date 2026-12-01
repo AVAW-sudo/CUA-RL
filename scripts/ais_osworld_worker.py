@@ -27,7 +27,7 @@ from src.environment import FrameworkVMManager, FrameworkVMProvider
 import src.task
 from src.session import OSWorldSession
 from src.task import OSWorldTask
-from ais_vm_check import Qemu, VM, check_sft_restore
+from ais_vm_check import Qemu, VM, check_sft_restore, scratch_root
 from qemu_runtime import require_kvm
 from ais_verifier import install_scoring_observer, prepare_guest_verifier, read_guest_file, run_bash_once, scoring_requests
 
@@ -208,7 +208,7 @@ class AisEnvironmentController(EnvironmentController):
         lease = uuid.uuid4().hex
         audit = self.audit / lease
         audit.mkdir()
-        scratch = tempfile.TemporaryDirectory(prefix='cua-vm-')
+        scratch = tempfile.TemporaryDirectory(prefix='cua-vm-', dir=scratch_root('vm'))
         vm = VM(self.tools, Path(scratch.name), audit, 0)
         self.leases[lease] = vm, scratch
         if owner is not None:
