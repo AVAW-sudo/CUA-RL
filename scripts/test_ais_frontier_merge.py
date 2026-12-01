@@ -20,6 +20,7 @@ class FrontierMergeTest(unittest.TestCase):
                 if rank != 6:
                     path.write_text('{"status":"shard_complete"}')
             peer = directory / 'rank-6/status.json'
+            peer.write_text('{"stat')
             updates = iter(['collecting', 'shard_complete'])
             with patch('ais_frontier.time.sleep', side_effect=lambda _: peer.write_text(json.dumps({'status': next(updates)}))) as sleep:
                 wait_for_shards(directory)

@@ -1,0 +1,17 @@
+{
+  "revision": "ca4266e614883a8bed5b8e9caf4f0fcbccb6a023",
+  "sha256": "9fb9efdef9a651bba1c8e2bda4c88852678dac7403fd6ca78c301bd04c65403a",
+  "source": "osworld/generated_tasks",
+  "canary": "libreoffice_calc_21df9241-f8d7-4509-b7f1-37e501a823f7_task_verify_3",
+  "tasks": 792,
+  "families": 48,
+  "applications": {
+    "libreoffice_calc": 422,
+    "libreoffice_impress": 264,
+    "multi_apps": 56,
+    "libreoffice_writer": 50
+  },
+  "new_tasks": 791,
+  "previous_batch_sha256": "f56f0afb40b6fb5c4002807959dff2d27fe946e1f867ca0fa0ea3c267d6d9247",
+  "new_with_skill_hint": 395
+}

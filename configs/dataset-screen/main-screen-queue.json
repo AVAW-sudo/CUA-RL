@@ -1,0 +1,15 @@
+{
+  "batch_sha256": "9fb9efdef9a651bba1c8e2bda4c88852678dac7403fd6ca78c301bd04c65403a",
+  "operations": {
+    "path": "runs/dataset-screening/main-gate-20261201/operation-review.json",
+    "sha256": "cfe809288e8c46e658854f7fb93c373b64939d06951a502912764216f9ac5d4b"
+  },
+  "preflight": {
+    "path": "runs/dataset-screening/main-gate-20261201/preflight.json",
+    "sha256": "78a6033827da4e3e258ff5b977509b137d1dbcb5b4ba8ef5583ca418306ec8bf"
+  },
+  "controls": {
+    "path": "runs/dataset-screening/main-gate-20261201/controls.zip",
+    "sha256": "0abbdefee2a544e5ad3eb43064fbf938fdea3dd6984ba6816b46017428768609"
+  }
+}

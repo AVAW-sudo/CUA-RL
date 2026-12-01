@@ -76,7 +76,7 @@ def snapshot(project, campaign):
     return root
 
 
-def campaign_summary(parent, groups, digest):
+def campaign_summary(parent, groups, digest, shards=None):
     from ais_sft_audit import publish_summary
     from ais_vm_check import save
     records = {}
@@ -95,19 +95,20 @@ def campaign_summary(parent, groups, digest):
             lane.mkdir()
             save(lane / 'status.json', record)
         (stage / 'reuse').symlink_to((parent / 'reuse').resolve())
-        if not publish_summary(stage, groups, digest):
+        kwargs = {'shards': shards} if shards is not None else {}
+        if not publish_summary(stage, groups, digest, **kwargs):
             raise RuntimeError('Frozen evaluator did not summarize eight terminal rank records')
         report = json.loads((stage / 'summary.json').read_text())
     save(parent / 'summary.json', report)
     return report
 
 
-def run_campaign(parent, rank, source, groups, digest, full):
+def run_campaign(parent, rank, source, groups, digest, full, shards=None):
     # The launcher owns cross-Pod coordination, including for previously frozen evaluators.
     from ais_sft_audit import assignment, run_shard
     out = parent / f'rank-{rank}'
     out.mkdir(parents=True, exist_ok=full)
-    shard = assignment(groups, rank)
+    shard = shards[rank] if shards is not None else assignment(groups, rank)
     with (out / 'rank.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = out / 'status.json'
@@ -122,11 +123,11 @@ def run_campaign(parent, rank, source, groups, digest, full):
     # AIS can terminate the other Pods when its master exits.
     seconds = int(os.environ.get('CUA_AUDIT_JOIN_SECONDS', '0' if full else '21600'))
     until = time.monotonic() + seconds
-    while not (report := campaign_summary(parent, groups, digest)):
+    while not (report := campaign_summary(parent, groups, digest, shards)):
         if seconds and time.monotonic() >= until:
             raise TimeoutError(f'Some audit ranks have not finished. See {parent}/rank-*/status.json')
         time.sleep(5)
-    print(f'AIS SFT audit summary: {parent / "summary.json"}', flush=True)
+    print(f'AIS evaluation summary: {parent / "summary.json"}', flush=True)
     if report['failed_ranks']:
         raise RuntimeError(f'Failed evaluation ranks: {list(report["failed_ranks"])}')
 

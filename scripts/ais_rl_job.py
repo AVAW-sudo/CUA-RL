@@ -29,10 +29,12 @@ def local_controller(directory):
 
 def start_desktop(directory):
     print('AIS RL: starting the local OSWorld controller and worker', flush=True)
+    limits = (['--concurrency', os.getenv('CUA_RL_DESKTOPS_PER_RANK', '2')]
+              if os.getenv('CUA_RL_BACKEND') == 'verl' else [])
     return subprocess.Popen(
         ['bash', str(ROOT / 'AIS_ENTRY.txt'), 'rl-desktop', '--host', '127.0.0.1',
          '--advertise-host', '127.0.0.1', '--port', '0', '--worker-port', '0',
-         '--ready-file', str(directory / 'ready.json')],
+         '--ready-file', str(directory / 'ready.json'), *limits],
         env=dict(os.environ, CUDA_VISIBLE_DEVICES=''), start_new_session=True)
 
 

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from aiohttp import ClientError, ClientResponseError, ClientSession, ClientTimeout
-from ais_frontier_shards import write_shard_rates
+from ais_frontier_shards import require_equivalent_protocol, write_shard_rates
 from build_initial_rates import TERMINAL_AGENT_STATES
 from inference_pool import load_services
 from run_benchmark import ROOT, write_json
@@ -104,7 +104,8 @@ async def collect_all(args):
         raise ValueError(f'Probe task is outside the selected indices: {args.probe_one}')
     directory = args.output.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    protocol = {'model_revision': primary['model_revision'], 'tasks': len(indices), 'task_name': args.task_name, 'runs_per_task': 4,
+    runs_per_task = 1 if args.heldout_eval else 4
+    protocol = {'model_revision': primary['model_revision'], 'tasks': len(indices), 'task_name': args.task_name, 'runs_per_task': runs_per_task,
                 'temperature': 0.8, 'max_tokens': 4096, 'max_turns': 50, 'max_total_len': 30000,
                 'generation_transport_retries': 1,
                 'images_to_keep': 5, 'min_removal_threshold': 5, 'agent_version': 'scalecua_osworld',
@@ -114,13 +115,12 @@ async def collect_all(args):
                 'services': [{k: s.get(k) for k in ['model_revision', 'model_dir', 'served_model_name',
                                                   'base_url', 'command', 'runtime_compatibility']} for s in services]}
     if args.reused_protocol:
-        from ais_frontier_shards import require_equivalent_protocol
         require_equivalent_protocol(json.loads(args.reused_protocol.read_text()), protocol)
     protocol_path = directory / 'protocol.json'
     if protocol_path.exists():
         original = json.loads(protocol_path.read_text())
         if original != protocol:
-            if args.screening and args.reused_protocol:
+            if args.heldout_eval or (args.screening and args.reused_protocol):
                 require_equivalent_protocol(original, protocol)
             else:
                 raise ValueError('Frontier pre-run protocol changed; preserve this run and use a new directory')
@@ -244,7 +244,7 @@ async def collect_all(args):
         group_size = args.concurrency if args.screening else max(1, len(selected))
         controls = {}
         for start in range(0, len(selected), group_size):
-            for run in ([1] if args.probe_one else range(1, 5)):
+            for run in ([1] if args.probe_one else range(1, runs_per_task + 1)):
                 for index in selected[start:start + group_size]:
                     path = directory / index / str(run)
                     if not (path / 'result.json').exists():
@@ -272,7 +272,7 @@ async def collect_all(args):
                                                'result': json.loads(path.read_text())})
         return
     # The dataset screener audits each slot and publishes partial coverage itself.
-    if not args.screening:
+    if not args.screening and not args.heldout_eval:
         write_shard_rates(directory, args.rates_output, protocol, indices, primary['served_model_name'])
 
 
@@ -281,7 +281,9 @@ if __name__ == '__main__':
     p.add_argument('--service-pool', type=Path, required=True)
     p.add_argument('--primary-service', type=Path, default=ROOT / 'runs/inference-service.json')
     p.add_argument('--probe-one', metavar='TASK', help='Collect only round one of this selected task')
-    p.add_argument('--screening', action='store_true', help='Leave per-slot evidence for the screening audit')
+    purpose = p.add_mutually_exclusive_group()
+    purpose.add_argument('--screening', action='store_true', help='Leave per-slot evidence for the screening audit')
+    purpose.add_argument('--heldout-eval', action='store_true', help='One scored rollout per held-out task')
     p.add_argument('--check-initial-state', action='store_true', help='Require a zero-reward untouched control before SFT trials')
     p.add_argument('--indices', type=Path, default=ROOT / 'configs/rl-indices.json')
     p.add_argument('--task-name', default='osworld-rl')

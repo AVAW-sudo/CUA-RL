@@ -133,6 +133,17 @@ class FrontierCollectorTest(unittest.TestCase):
                 subprocess.run(retry, check=True, capture_output=True, timeout=40)
                 self.assertEqual(calls['/chat/completions'], before)
                 self.assertEqual((folder / 'protocol.json').read_bytes(), previous)
+                heldout = base / 'heldout'
+                heldout_cmd = cmd + ['--output', str(heldout), '--heldout-eval']
+                before = calls['/chat/completions']
+                subprocess.run(heldout_cmd, check=True, capture_output=True, timeout=40)
+                self.assertEqual(calls['/chat/completions'] - before, 2)
+                self.assertEqual(json.loads((heldout / 'protocol.json').read_text())['runs_per_task'], 1)
+                self.assertEqual(len(list(heldout.glob('*/1/result.json'))), 2)
+                identity['command'][4] = '/resumed-mount/fixture'
+                meta.write_text(json.dumps(identity))
+                subprocess.run(heldout_cmd, check=True, capture_output=True, timeout=40)
+                self.assertEqual(calls['/chat/completions'] - before, 2)
                 identity['model_revision'] = 'different-model'
                 meta.write_text(json.dumps(identity))
                 self.assertNotEqual(subprocess.run(retry, capture_output=True, timeout=40).returncode, 0)

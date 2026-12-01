@@ -10,11 +10,12 @@ def add_final_save(source):
     block = source[source.index(start):source.index(end)]
     replacement = block.replace(start, '        if global_step % save_interval == 0 or global_step == max_steps - 1:\n', 1)
     save_call = '            actor.save_checkpoint(str(checkpoint_dir))\n'
-    if replacement.count(save_call) != 1:
+    waited_call = '            ray.get(actor.save_checkpoint(str(checkpoint_dir)))\n'
+    if replacement.count(save_call) + replacement.count(waited_call) != 1:
         raise ValueError('Unknown collective checkpoint call in the pinned trainer')
     # CollectiveHandle returns one ObjectRef per actor. Publish the iteration
     # marker only after every model, optimizer and HF save has succeeded.
-    replacement = replacement.replace(save_call, '            ray.get(actor.save_checkpoint(str(checkpoint_dir)))\n')
+    replacement = replacement.replace(save_call, waited_call)
     marker = ('            with open(save_path / "latest_checkpointed_iteration.txt", "w") as f:\n'
               '                f.write(str(global_step))\n')
     if marker in replacement:

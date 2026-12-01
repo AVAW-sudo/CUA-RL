@@ -6,6 +6,8 @@ __pycache__/
 *.pyc
 .venv/
 .env
+/WANDB_API_KEY.txt
+/wandb/
 reports/*
 !reports/.gitkeep
 archive/

@@ -9,11 +9,13 @@ import shutil
 import tempfile
 
 
-def prepare_weights(checkpoint, revision, source, shards, view, lock):
-    record = json.loads(lock.read_text())[checkpoint]
+def prepare_weights(checkpoint, revision, source, shards, view, lock, record=None):
+    if record is None:
+        record = json.loads(lock.read_text())[checkpoint]
     expected = record['sha256']
-    index = json.loads((source / 'model.safetensors.index.json').read_text())
-    if record['revision'] != revision or set(index['weight_map'].values()) != set(expected):
+    index = source / 'model.safetensors.index.json'
+    names = set(json.loads(index.read_text())['weight_map'].values()) if index.is_file() else {'model.safetensors'}
+    if record['revision'] != revision or names != set(expected):
         raise ValueError('Checkpoint revision or weight index mismatch')
     view.mkdir()
     def transfer(name, directory, copy):
@@ -62,7 +64,14 @@ def prepare_weights(checkpoint, revision, source, shards, view, lock):
             list(pool.map(lambda name: transfer(name, directory, False), expected))
     for name in expected:
         (view / name).symlink_to(directory / name)
-    for path in source.iterdir():
-        if path.suffix in ('.json', '.jinja', '.model', '.txt') and path.is_file():
-            (view / path.name).symlink_to(path.resolve())
+    if 'metadata_sha256' in record:
+        for name, digest in record['metadata_sha256'].items():
+            blob = (source / name).read_bytes()
+            if hashlib.sha256(blob).hexdigest() != digest:
+                raise ValueError(f'Checkpoint metadata changed: {name}')
+            (view / name).write_bytes(blob)
+    else:
+        for path in source.iterdir():
+            if path.suffix in ('.json', '.jinja', '.model', '.txt') and path.is_file():
+                (view / path.name).symlink_to(path.resolve())
     return expected

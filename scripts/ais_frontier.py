@@ -57,7 +57,8 @@ def check_services(policy, desktop, out):
 
 
 @contextmanager
-def collector_services(out, indices, expected, status, screen_lanes):
+def collector_services(out, indices, expected, status, screen_lanes, *, generated_data=None,
+                       eval_split=None, checkpoint='osworld-sft'):
     base = ROOT.parent.parent
     binding = []
     with ExitStack() as sockets:
@@ -70,7 +71,7 @@ def collector_services(out, indices, expected, status, screen_lanes):
     service_dir = out / 'policy'
     service_state = service_dir / 'service.json'
     pool = out / 'pool.json'
-    save(pool, {'checkpoint': 'osworld-sft', 'service_states': [str(service_state)]})
+    save(pool, {'checkpoint': checkpoint, 'service_states': [str(service_state)]})
     status['controller'] = controller
     save(out / 'status.json', status)
     with ExitStack() as stack:
@@ -81,13 +82,15 @@ def collector_services(out, indices, expected, status, screen_lanes):
             return child
         policy_command = [sys.executable, '-u', str(ROOT / 'scripts/ais_frontier_server.py'),
                           '--state-dir', str(service_dir), '--port', policy_port]
+        if eval_split:
+            policy_command += ['--eval-checkpoint', checkpoint]
         if screen_lanes:
             policy_command.append('--local-weights')
         policy = launch('policy', policy_command, os.environ)
         runtime, status['worker_cache'] = stage_worker(Path(os.getenv(
             'CUA_WORKER_MANIFEST', base / 'ENV/cache/ais-osworld-worker/manifest.json')))
         cpu_env = dict(os.environ, PYTHONPATH=str(runtime / 'site'))
-        if 'CUA_SCREEN_PROTOCOL' in cpu_env:
+        if 'CUA_SCREEN_PROTOCOL' in cpu_env or eval_split:
             cpu_env.setdefault('CUA_SOURCE_DIR', str(runtime / 'SCALE-CUA'))
         executable = sys.executable if sys.version_info[:2] == (3, 10) else str(base / 'ENV/conda_envs/test-gpu/bin/python')
         cpu = [os.getenv('CUA_WORKER_PYTHON', executable), '-S', '-u']
@@ -96,6 +99,10 @@ def collector_services(out, indices, expected, status, screen_lanes):
                                  '--port', controller_port, '--worker-port', worker_port]
         if screen_lanes is not None:
             desktop_command += ['--task-indices', str(indices), '--concurrency', str(screen_lanes)]
+        if generated_data is not None:
+            desktop_command += ['--generated-data', str(generated_data)]
+        if eval_split:
+            desktop_command += ['--eval-split', eval_split]
         desktop = launch('desktop', desktop_command, cpu_env)
         until = time.monotonic() + 3600
         while time.monotonic() < until:
@@ -122,7 +129,9 @@ def collector_services(out, indices, expected, status, screen_lanes):
                              '--rates-output', str(destination / 'rates.json')]
             if (screen_lanes or 1) == 1:
                 command += ['--private-worker', f'http://127.0.0.1:{worker_port}/api']
-            if screen_lanes:
+            if eval_split:
+                command.append('--heldout-eval')
+            elif screen_lanes:
                 command.append('--screening')
             if check_initial_state:
                 command.append('--check-initial-state')
@@ -137,7 +146,7 @@ def collector_services(out, indices, expected, status, screen_lanes):
                     check_services(policy, desktop, out)
                     if screen_lanes and time.monotonic() >= next_report:
                         scored = sum(1 for _ in (destination / 'episodes').glob('*/*/result.json'))
-                        status.update(scored=scored, trials=4 * len(read(indices)))
+                        status.update(scored=scored, trials=(1 if eval_split else 4) * len(read(indices)))
                         save(out / 'status.json', status)
                         print(f"Screening rank {status['rank']} | {scored}/{status['trials']} terminal scores", flush=True)
                         next_report = time.monotonic() + 60
@@ -156,14 +165,14 @@ def run_collector(out, indices, expected, status, probe, reused_protocol, *, scr
         collect(out, indices, probe, reused_protocol, check_initial_state)
 
 
-def wait_for_shards(directory):
-    pending = set(range(8))
+def wait_for_shards(directory, world_size=8):
+    pending = set(range(world_size))
     until = time.monotonic() + int(os.environ.get('CUA_FRONTIER_JOIN_SECONDS', '86400'))
     print(f'Waiting for Frontier shards in {directory}', flush=True)
     while pending:
         for rank in sorted(pending):
             path = directory / f'rank-{rank}/status.json'
-            record = read_rank_status(path, missing_ok=True)
+            record = read_rank_status(path, missing_ok=True, poll=True)
             if record is None:
                 continue
             if record['status'] == 'failed':

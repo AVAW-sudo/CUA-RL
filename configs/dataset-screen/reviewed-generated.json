@@ -1,0 +1,8 @@
+{
+  "revision": "ca4266e614883a8bed5b8e9caf4f0fcbccb6a023",
+  "batch_sha256": "f56f0afb40b6fb5c4002807959dff2d27fe946e1f867ca0fa0ea3c267d6d9247",
+  "tasks": {
+    "libreoffice_calc_f9584479-3d0d-4c79-affa-9ad7afdd8850_task_verify_21": "fc1a3a21e37702cda02e198933159e692edce35fd7a19b97232f07410150203d",
+    "libreoffice_calc_f9584479-3d0d-4c79-affa-9ad7afdd8850_task_verify_65": "36c3d6966cdff08f9a5252fcd83d9a2e81e4c1eb8a75c42b25019c2629d3abfc"
+  }
+}

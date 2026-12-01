@@ -153,14 +153,16 @@ def verify_cluster(info):
         if (len(results) != WORLD or len(node_ids) != WORLD or [uuid for _, uuid in results] != expected
                 or {n['NodeID'] for n in nodes} != node_ids or any(n['Resources'].get('GPU') != 1 for n in nodes)):
             raise RuntimeError(f'Ray GPU placement differs from AIS allocation: {results}')
-        groups = [placement_group([{'CPU': 1, 'GPU': 1}] * count) for count in (2, 6)]
+        hybrid = os.getenv('CUA_RL_BACKEND') == 'verl'
+        groups = [placement_group([{'CPU': 1, 'GPU': 1}] * count) for count in ((8,) if hybrid else (2, 6))]
         try:
             ray.get([group.ready() for group in groups], timeout=90)
         finally:
             for group in groups:
                 remove_placement_group(group)
-        save(Path(info['run']) / 'placement.json', {'nodes_and_uuids': results, 'rollout': 2, 'actor_reference': 6})
-        print('Ray placement passed: eight distinct nodes and assigned GPUs, 2 rollout + 6 actor/reference', flush=True)
+        roles = {'hybrid_pool': 8} if hybrid else {'rollout': 2, 'actor_reference': 6}
+        save(Path(info['run']) / 'placement.json', {'nodes_and_uuids': results, **roles})
+        print(f'Ray placement passed: eight distinct Ray nodes and assigned GPUs, {roles}', flush=True)
     finally:
         ray.shutdown()
 
@@ -259,9 +261,9 @@ def supervise(info, rank, local_dir, args):
                     wait_for('all desktop workers', peers.all_ready, 1900)
                     trainer = start([sys.executable, '-u', str(ROOT / 'scripts/launch_local_rl.py'),
                                      '--ais-pilot', *args], dict(env, CUA_CONTROLLER_URL=endpoint), 60)
-                    wait_for('GRPO driver', lambda: trainer.poll() is not None)
+                    wait_for('RL driver', lambda: trainer.poll() is not None)
                     if trainer.returncode:
-                        raise RuntimeError(f'GRPO driver exited with code {trainer.returncode}')
+                        raise RuntimeError(f'RL driver exited with code {trainer.returncode}')
             # Keep the head alive until every worker has observed the driver outcome.
             finished = run / 'driver-finished.json'
             if rank == 0:

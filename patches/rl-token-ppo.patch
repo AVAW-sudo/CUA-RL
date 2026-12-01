@@ -1,0 +1,264 @@
+--- a/scalecua_rl/examples/training/async_trainer.py
++++ b/scalecua_rl/examples/training/async_trainer.py
+@@ -276,6 +276,15 @@
+             "GSPO changes the policy loss, while the advantage stays GRPO-style group-relative reward."
+         )
+ 
++    critic = None
++    if "critic" in config:
++        from cua_ppo import TokenCritic, complete_prompt_batch, reference_loss, valid_trajectories
++        if (adv_config["adv_estimator"] != "gae" or not loss_config.get("use_kl_loss")
++                or not config["dynamic_sampling"]["enabled"] or config.get("sampling")
++                or config["first_step_ratio"] != 1):
++            raise ValueError("The synchronous PPO path requires Frontier sampling, a reference forward and one complete batch")
++        critic = TokenCritic(config)
++
+     is_vision_model = config.get("is_vision_model", False)
+     task_config["is_vision_model"] = is_vision_model
+ 
+@@ -416,7 +425,7 @@
+         ),
+         max_queue_size=real_bsz * 2,
+         max_buffer_size=real_bsz * 2,
+-        buffer_group_size=n,
++        buffer_group_size=1 if critic is not None else n,
+         num_workers=concurrency,
+         event_loop=event_loop,
+         num_threads=num_threads_per_process
+@@ -437,7 +446,7 @@
+             global_step = int(step) + 1
+             resume_path = save_path / f"global_step_{step}"
+             print(f"resuming training from {resume_path}")
+-            actor.load_checkpoint(str(resume_path))
++            ray.get(actor.load_checkpoint(str(resume_path)))
+     else:
+         marker_file.parent.mkdir(parents=True, exist_ok=True)
+         marker_file.touch()
+@@ -520,6 +529,10 @@
+             config,
+             generator=train_dataloader_generator,
+         )
++        if critic is not None and global_step > 1:
++            critic.load(resume_path, train_dataloader_generator)
++            sampler_state = save_path / "dynamic_sampling_state" / f"global_step_{global_step - 1}.json"
++            dynamic_sampler.load_json_state(json.loads(sampler_state.read_text())["task_stats"])
+         dataloader = None  # Will sample directly from sampler
+     elif use_curriculum_sampling:
+         print("[Curriculum Sampling] Enabled with task-level easy-to-hard sampling")
+@@ -599,6 +612,9 @@
+                 # Note: queue_maxsize already accounts for n (real_bsz * 2 = batch_size * n * 2)
+                 # So we need to sample queue_space // n items, then repeat each n times
+                 queue_space = train_task_manager.queue_maxsize - train_task_manager.queue_size
++                if critic is not None:
++                    # No on-policy episodes may straddle a weight broadcast.
++                    queue_space = real_bsz
+                 num_samples = queue_space // n  # Divide by n since each sample will be repeated n times
+                 if num_samples > 0:
+                     sample_type = config.get("dynamic_sampling", {}).get("sample_type", "weighted")
+@@ -608,6 +624,9 @@
+                         batch_indices = dynamic_sampler.sample_batch_random(num_samples)
+                     else:
+                         raise ValueError(f"Invalid sample type: {sample_type}")
++                    if critic is not None:
++                        batch_indices = complete_prompt_batch(batch_indices, len(combined_dataset), num_samples,
++                                                              train_dataloader_generator)
+                     enqueue_repeated_items(train_task_manager, combined_dataset, batch_indices, n)
+             elif use_curriculum_sampling:
+                 queue_space = train_task_manager.queue_maxsize - train_task_manager.queue_size
+@@ -630,6 +649,14 @@
+             if use_dapo_sampling:
+                 data, dapo_stats = filter_dapo_groups(data, sampling_config.get("dapo", {}))
+                 sampler_step_stats.update(dapo_stats)
++            if critic is not None:
++                data = valid_trajectories(data, real_bsz)
++                metrics["ppo/attempted_episodes"] = real_bsz
++                metrics["ppo/usable_episodes"] = len(data)
++                if data:
++                    durations = torch.tensor([ep[-1]["metrics"]["ppo_episode_seconds"] for ep in data])
++                    metrics["ppo/episode_seconds_p50"] = durations.median().item()
++                    metrics["ppo/episode_seconds_p95"] = durations.quantile(0.95).item()
+             rollout_groups = data
+             last_data = [sample[-1] for sample in data if sample]
+             original_data = [x for sample in data if sample for x in sample ]
+@@ -660,10 +687,11 @@
+             global_step += 1
+             continue
+         # advantage
+-        with timer.time("adv"):
+-            adv = compute_advantage(data, **config.get("advantage", {}))
+-            for item, adv_item in zip(data, adv):
+-                item.update(adv_item)
++        if critic is None:
++            with timer.time("adv"):
++                adv = compute_advantage(data, **config.get("advantage", {}))
++                for item, adv_item in zip(data, adv):
++                    item.update(adv_item)
+ 
+         replay_data = []
+         replay_sample_stats = {}
+@@ -681,13 +709,20 @@
+         # ref
+         if loss_config.get("use_kl_loss", False):
+             with timer.time("ref"):
++                ref_loss = (partial(reference_loss, config=loss_config, width=config["critic"]["feature_width"])
++                            if critic is not None else partial(log_prob_loss, config=loss_config))
+                 log_probs = ray.get(ref.forward_backward(
+-                    train_data, partial(log_prob_loss, config=loss_config), forward_only=True, unpack=True, pack_seqs=not is_vision_model
++                    train_data, ref_loss, forward_only=True, unpack=True, pack_seqs=not is_vision_model
+                 ))[-1]
+                 r = ref.step_finished()
+                 for item, log_prob in zip(train_data, log_probs["log_prob"]):
+                     item["ref_log_prob"] = log_prob
+                 ray.get(r)
++
++        if critic is not None:
++            with timer.time("update_critic"):
++                critic_metrics = critic.update(rollout_groups, log_probs["critic_features"], ray.get)
++                append_with_prefix(metrics, "critic/", critic_metrics)
+ 
+         # actor
+         with timer.time("update_actor"):
+@@ -698,12 +733,16 @@
+                     item["loss_weight"] = item["loss_tokens"]
+                 else:
+                     raise NotImplementedError(f"unknown reduce mode {actor_config['reduce_mode']}")
+-            train_metrics = ray.get(actor.forward_backward(
+-                train_data, partial(ppo_loss, config=loss_config), unpack=True, pack_seqs=not is_vision_model
+-            ))[-1]
+-            grad_norm = ray.get(actor.step())[0]
+-            train_metrics["grad_norm"] = grad_norm
+-            append_with_prefix(metrics, "actor/", reduce_dict(train_metrics))
++            for epoch in range(config.get("actor_epochs", 1)):
++                train_metrics = ray.get(actor.forward_backward(
++                    train_data, partial(ppo_loss, config=loss_config), unpack=True, pack_seqs=not is_vision_model
++                ))[-1]
++                grad_norm = ray.get(actor.step())[0]
++                train_metrics["grad_norm"] = grad_norm
++                append_with_prefix(metrics, "actor/", reduce_dict(train_metrics))
++                if critic is not None:
++                    metrics[f"ppo/epoch_{epoch + 1}_clip_fraction"] = metrics["actor/pg_clipfrac"]
++                    metrics[f"ppo/epoch_{epoch + 1}_grad_norm"] = metrics["actor/grad_norm"]
+ 
+         data_metrics = gather_metrics(last_data)
+         append_with_prefix(metrics, "rl/", data_metrics)
+@@ -745,7 +784,9 @@
+         if global_step % save_interval == 0:
+             # save checkpoint
+             checkpoint_dir = save_path / f"global_step_{global_step}"
+-            actor.save_checkpoint(str(checkpoint_dir))
++            ray.get(actor.save_checkpoint(str(checkpoint_dir)))
++            if critic is not None:
++                critic.save(checkpoint_dir, train_dataloader_generator)
+             if use_dynamic_sampling and dynamic_sampler is not None:
+                 save_dynamic_sampling_state(save_path, dynamic_sampler, global_step)
+             if use_replay_sampling and replay_buffer is not None:
+@@ -754,6 +795,8 @@
+                 f.write(str(global_step))
+         ray.get(actor.step_finished())
+         timing_metrics = timer.step_end()
++        if critic is not None:
++            metrics["ppo/usable_episodes_per_gpu_hour"] = 3600 * len(rollout_groups) / (timing_metrics["step"] * total_gpus)
+         global_metrics = calc_data_metrics(train_data)
+         global_metrics["throughput"] = global_metrics["total_seq_len"] / timing_metrics["step"]
+         global_metrics["throughput_per_device"] = global_metrics["throughput"] / total_gpus
+--- a/scalecua_rl/trainer/src/agentrl/trainer/agentic/loops.py
++++ b/scalecua_rl/trainer/src/agentrl/trainer/agentic/loops.py
+@@ -991,8 +991,12 @@
+     log_probs = [0] * len(ids)
+     return_items = []
+     
++    dropped_actions = False
++
+     async def get_trace_item():
++        nonlocal dropped_actions
+         if len(ids) >= max_length:
++            dropped_actions |= any(loss_mask)
+             return None
+         ids_tensor = torch.tensor([ids[:max_length]])
+         text_pos_ids = torch.arange(0, ids_tensor.shape[1]).unsqueeze(0)
+@@ -1224,6 +1228,11 @@
+         task_log(task_index, log_dir, log_file, f"len of step traces {len(return_items)}")
+     
+     await end_fn(sid, done)
++    if os.getenv("CUA_PPO_STRICT_TRAJECTORIES") == "1":
++        if dropped_actions:
++            print(f"Dropping PPO episode {task_uid}: sampled actions missing from a length-limited segment", flush=True)
++            return None
++        obs_metrics["ppo_episode_seconds"] = time.time() - task_start_t
+     
+     for i in range(len(return_items)):
+         return_items[i]["reward"] = reward
+--- a/scalecua_rl/trainer/src/agentrl/trainer/algorithms/core_algos.py
++++ b/scalecua_rl/trainer/src/agentrl/trainer/algorithms/core_algos.py
+@@ -376,7 +376,7 @@
+         loss_agg_mode (str, optional):
+             Aggregation mode for `agg_loss`. Defaults to "token-mean".
+     """
+-    assert clip_ratio_c > 1.0, "The lower bound of the clip_ratio_c for dual-clip PPO should be greater than 1.0," + f" but get the value: {clip_ratio_c}."
++    assert clip_ratio_c is None or clip_ratio_c > 1.0, "The lower bound of the clip_ratio_c for dual-clip PPO should be greater than 1.0," + f" but get the value: {clip_ratio_c}."
+ 
+     negative_approx_kl = log_prob - old_log_prob
+     ratio = torch.exp(negative_approx_kl)
+@@ -390,6 +390,10 @@
+     pg_losses2 = -advantages * torch.clamp(ratio, 1 - cliprange_low, 1 + cliprange_high)  # - clip(ratio, 1-cliprange, 1+cliprange) * A
+     clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)  # max(-ratio * A, -clip(ratio, 1-cliprange, 1+cliprange) * A)
+     pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), loss_mask)
++
++    if clip_ratio_c is None:
++        pg_loss = agg_loss(loss_mat=clip_pg_losses1, loss_mask=loss_mask, loss_agg_mode=loss_agg_mode)
++        return pg_loss, pg_clipfrac, ppo_kl, pg_loss.new_zeros(())
+ 
+     pg_losses3 = -advantages * clip_ratio_c
+     clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
+--- a/scalecua_rl/trainer/src/agentrl/trainer/workers/megatron/megatron_worker.py
++++ b/scalecua_rl/trainer/src/agentrl/trainer/workers/megatron/megatron_worker.py
+@@ -17,7 +17,7 @@
+     all_loss = []
+     metrics = []
+     indices = inputs.pop("indices")
+-    batch_weight = sum(inputs["loss_weight"])
++    batch_weight = 1.0 if inputs.get("dp_padding") else sum(inputs["loss_weight"])
+     cp_size = mpu.get_context_parallel_world_size()
+     cp_rank = mpu.get_context_parallel_rank()
+ 
+@@ -39,7 +39,8 @@
+         item = {k: v[:, last_idx:tail] for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+         sample_idx = inputs["sample_idx"][i]
+         loss, metric = loss_fn(output_item, item, use_megatron=True, cp_rank=cp_rank, cp_world_size=cp_size)
+-        metrics.append((sample_idx, metric))
++        if not inputs.get("dp_padding"):
++            metrics.append((sample_idx, metric))
+         all_loss.append(loss * inputs["loss_weight"][i] / batch_weight)
+         last_idx = index
+ 
+@@ -600,7 +601,8 @@
+             raise ValueError("currently does not support vpp")
+         dp_rank = mpu.get_data_parallel_rank()
+         dp_world_size = mpu.get_data_parallel_world_size()
+-        micro_batches = pack(data=mini_batch, max_tokens=max_tokens, multiple_of=dp_world_size)
++        micro_batches = pack(data=mini_batch, max_tokens=max_tokens, multiple_of=dp_world_size,
++                             zero_weight_padding=self.config.get("zero_weight_dp_padding", False))
+         micro_batches = micro_batches[dp_rank::dp_world_size]
+ 
+         total_seqlen = max_tokens
+--- a/scalecua_rl/trainer/src/agentrl/trainer/utils/utils.py
++++ b/scalecua_rl/trainer/src/agentrl/trainer/utils/utils.py
+@@ -246,13 +246,16 @@
+     return wrapper
+ 
+ 
+-def pack(data: list[dict], max_tokens, multiple_of: int = 1) -> list[list[dict]]:
++def pack(data: list[dict], max_tokens, multiple_of: int = 1, zero_weight_padding: bool = False) -> list[list[dict]]:
+     seq_lens = {i: d["seq_len"] for i, d in enumerate(data)}
+     bins = binpacking.to_constant_volume(seq_lens, max_tokens)
+     num_bins = math.ceil(len(bins) / multiple_of) * multiple_of
+     # num_bins = len(data) # micro batch size to 1 for glm41v bug
+     bins = binpacking.to_constant_bin_number(seq_lens, num_bins)
+-    packed_data = [[data[i] for i in b] if b else [data[-1]] for b in bins]
++    # All DP ranks execute the same number of collectives. A padding-only bin
++    # has a real forward shape but must contribute neither PPO gradient nor metrics.
++    padding = dict(data[-1], loss_weight=0.0, dp_padding=True) if zero_weight_padding else data[-1]
++    packed_data = [[data[i] for i in b] if b else [padding] for b in bins]
+     packed_data = sorted(packed_data, key=lambda bin: sum([x.get("image_num", 0) for x in bin]))
+     max_seq_len = max(seq_lens.values())
+     print(f"[pack] before: {len(data)} samples, after: {len(packed_data)} bins, max_sample_len: {max_seq_len}")

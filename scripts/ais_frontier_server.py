@@ -71,7 +71,7 @@ def main():
     parser.add_argument('--probe-image', type=Path, help='Verify one real screenshot and stop')
     parser.add_argument('--state-dir', type=Path, help='Unique new directory for this service')
     parser.add_argument('--local-weights', action='store_true', help='Stage digest-checked weights on node-local storage')
-    parser.add_argument('--eval-checkpoint', choices=['osworld-sft', 'scienceboard-sft'],
+    parser.add_argument('--eval-checkpoint', choices=['osworld-sft', 'scienceboard-sft', 'reproduced-rl'],
                         help='Use the archived benchmark decoding settings for this SFT checkpoint')
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -88,12 +88,16 @@ def main():
     if args.eval_checkpoint:
         from checkpoint_specs import checkpoint_spec
         spec = checkpoint_spec(ROOT, checkpoint)
-        protocol_path = ROOT / 'runs' / spec['state_file']
+        protocol_name = os.environ.get('CUA_BENCH_PROTOCOL')
+        protocol_spec = checkpoint_spec(ROOT, protocol_name + '-sft') if protocol_name else spec
+        protocol_path = ROOT / 'runs' / protocol_spec['state_file']
         primary = json.loads(protocol_path.read_text())
         source = {'repo_id': spec['model_id'], 'revision': spec['model_revision']}
-        model = (base / 'MODEL' / Path(spec['model_dir']).name).resolve(strict=True)
-        if primary['served_model_name'] != spec['served_model_name']:
-            raise ValueError('Archived benchmark model name mismatch')
+        model = (Path(spec['model_dir']) if checkpoint == 'reproduced-rl'
+                 else base / 'MODEL' / Path(spec['model_dir']).name).resolve(strict=True)
+        if (primary['served_model_name'] != protocol_spec['served_model_name']
+                or primary['model_revision'] != protocol_spec['model_revision']):
+            raise ValueError('Archived benchmark protocol identity mismatch')
     else:
         protocol_path = Path(os.environ.get('CUA_SCREEN_PROTOCOL', ROOT / 'runs/frontier-pilot-initialization/protocol.json'))
         protocol = json.loads(protocol_path.read_text())
@@ -102,7 +106,7 @@ def main():
         if protocol['model_revision'] != source['revision']:
             raise ValueError('Unexpected archived Frontier revision')
         model = Path(os.getenv('CUA_MODEL_DIR', base / 'MODEL/THUDM-ScaleCUA-qwen3-vl-osworld-sft')).resolve(strict=True)
-    if primary['model_revision'] != source['revision']:
+    if not args.eval_checkpoint and primary['model_revision'] != source['revision']:
         raise ValueError('Unexpected archived SFT revision')
     cmd = list(primary['command'])
     if cmd[1:3] != ['-m', 'vllm.entrypoints.openai.api_server'] or cmd[cmd.index('--tensor-parallel-size') + 1] != '1':
@@ -112,11 +116,12 @@ def main():
     if args.eval_checkpoint:
         # The 65,536-token service rejected an observed 66,529-token benchmark input.
         cmd[cmd.index('--max-model-len') + 1] = '200000'
+        cmd[cmd.index('--served-model-name') + 1] = spec['served_model_name']
     url = f'http://127.0.0.1:{args.port}'
     state = {
         'status': 'starting', 'checkpoint': checkpoint, 'generation_overrides': primary.get('generation_overrides', {}), 'model_revision': source['revision'],
-        'model_id': source['repo_id'], 'model_dir': str(model), 'served_model_name': primary['served_model_name'],
-        'runtime_compatibility': primary.get('runtime_compatibility'), 'base_url': url + '/v1',
+        'model_id': source['repo_id'], 'model_dir': str(model), 'served_model_name': cmd[cmd.index('--served-model-name') + 1],
+        'runtime_compatibility': None if args.eval_checkpoint else primary.get('runtime_compatibility'), 'base_url': url + '/v1',
         'hostname': socket.gethostname(), 'source_protocol_sha256': hashlib.sha256(protocol_path.read_bytes()).hexdigest(),
     }
     model_view = None
@@ -146,12 +151,14 @@ def main():
             view = Path(model_view.name) / model.name
             local = env.get('CUA_SFT_LOCAL_SHARDS')
             state['weight_sha256'] = prepare_weights(checkpoint, source['revision'], model, Path(local) if local else None,
-                                                     view, ROOT / 'configs/sft-eval-weights.json')
+                                                     view, ROOT / 'configs/sft-eval-weights.json',
+                                                     spec.get('weight_record') if args.eval_checkpoint else None)
             cmd[cmd.index('--model') + 1] = str(view)
             state['served_path'] = str(view)
         if checkpoint == 'scienceboard-sft':
             adapter = ROOT / 'scripts/scienceboard_tokenizer_compat/sitecustomize.py'
-            if hashlib.sha256(adapter.read_bytes()).hexdigest() != primary['runtime_compatibility']['sha256']:
+            state['runtime_compatibility'] = json.loads((ROOT / 'runs' / spec['state_file']).read_text())['runtime_compatibility']
+            if hashlib.sha256(adapter.read_bytes()).hexdigest() != state['runtime_compatibility']['sha256']:
                 raise ValueError('Unexpected ScienceBoard tokenizer adapter')
             env['CUA_SCI_TOKENIZER_MODEL_ROOT'] = state.get('served_path', str(model))
             env['PYTHONNOUSERSITE'] = '1'

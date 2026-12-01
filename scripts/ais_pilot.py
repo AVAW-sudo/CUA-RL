@@ -64,7 +64,8 @@ def trainer_source_errors(root):
     pinned = root / 'SCALE-CUA/scalecua_rl/trainer/src/agentrl/trainer'
     errors = []
     for rel in ('agentic/loops.py', 'components/buffer.py', 'components/nccl_tensor_comm.py',
-                'components/task_manager.py', 'workers/collective_handle.py',
+                'components/task_manager.py', 'algorithms/core_algos.py', 'utils/utils.py',
+                'workers/megatron/megatron_worker.py', 'workers/collective_handle.py',
                 'workers/vllm/async_vllm_worker.py', 'workers/vllm/rlhf_utils.py',
                 'checkpoint/megatron_swift_checkpoint_manager.py'):
         if not (package / rel).is_file() or (package / rel).read_bytes() != (pinned / rel).read_bytes():
@@ -75,14 +76,22 @@ def trainer_source_errors(root):
 
 def prepare(root):
     pilot = json.loads((root / 'configs/original-rl-pilot-pipeline.json').read_text())
-    config = yaml.safe_load((root / pilot['training_config']).read_text())
+    from ais_reviewed_grpo import training_config
+    algorithm = os.getenv('CUA_RL_ALGORITHM', 'grpo')
+    reviewed_indices = os.getenv('CUA_GRPO_TRAIN_INDICES')
+    indices_path = Path(reviewed_indices) if reviewed_indices else root / 'configs/original-pilot/train-indices.json'
+    expected = set(json.loads(indices_path.read_text()))
+    config = training_config(root, pilot, algorithm, len(expected), os.getenv('CUA_PPO_SMOKE') == '1')
     task = pilot['task_name']
     model = Path(os.environ.get('CUA_MODEL_DIR', root.parent.parent / 'MODEL' / Path(config['model_path']).name)).resolve()
     rates = Path(os.environ.get('CUA_FRONTIER_RATES', root / 'configs/original-pilot/initial_pass_rates.json')).resolve()
     controller = (os.environ.get('CUA_CONTROLLER_URL') or config['task']['base_url']).rstrip('/')
-    expected = set(json.loads((root / 'configs/original-pilot/train-indices.json').read_text()))
+    run_prefix = 'original-grpo-reviewed' if reviewed_indices else 'original-grpo-pilot'
 
-    print(f'AIS GRPO pilot | host={socket.gethostname()} | python={sys.executable}', flush=True)
+    if algorithm == 'ppo':
+        run_prefix = 'ppo-reviewed-smoke' if os.getenv('CUA_PPO_SMOKE') == '1' else 'ppo-reviewed'
+
+    print(f'AIS {run_prefix} | {len(expected)} tasks | host={socket.gethostname()} | python={sys.executable}', flush=True)
     errors = []
     world_size = os.getenv('WORLD_SIZE', '1')
     if os.getenv('CUA_DISTRIBUTED_RUN'):
@@ -131,7 +140,7 @@ def prepare(root):
         values = json.loads(rates.read_text()).get(task, {})
         if (not isinstance(values, dict) or set(values) != expected or
                 any(type(v) not in (int, float) or v not in (0, 0.25, 0.5, 0.75, 1) for v in values.values())):
-            errors.append(f'Invalid rates for the {len(expected)} pilot tasks: {rates}')
+            errors.append(f'Invalid rates for the {len(expected)} training tasks: {rates}')
     managed = os.getenv('CUA_LOCAL_DESKTOP_DIR') if not os.getenv('CUA_CONTROLLER_URL') else None
     if not errors or not managed:
         if managed:
@@ -141,7 +150,7 @@ def prepare(root):
             with urllib.request.urlopen(f'{controller}/get_indices?name={task}', timeout=5) as response:
                 indices = json.load(response)
             if not isinstance(indices, list) or {str(i) for i in indices if i != -1} != expected:
-                errors.append(f'Controller does not serve the pilot task set: {controller}')
+                errors.append(f'Controller does not serve the {len(expected)} selected training tasks: {controller}')
             with urllib.request.urlopen(f'{controller}/list_workers', timeout=5) as response:
                 workers = json.load(response)[task]['workers'].values()
                 capacity = sum(w['capacity'] for w in workers if w['status'] == 'ALIVE' and not w['stale'])
@@ -161,7 +170,7 @@ def prepare(root):
     subprocess.run([sys.executable, str(root / 'scripts/smoke_training_runtime.py'), '--ais'], check=True)
     parent = root / 'runs/ais'
     parent.mkdir(parents=True, exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix='original-grpo-pilot-', dir=parent))
+    output = Path(tempfile.mkdtemp(prefix=run_prefix + '-', dir=parent))
     checkpoint_base = os.getenv('CUA_CHECKPOINT_DIR')
     checkpoint_dir = Path(checkpoint_base).expanduser().resolve() / output.name if checkpoint_base else output / 'checkpoints'
     checkpoint_dir.mkdir(parents=True, exist_ok=False)
@@ -170,6 +179,9 @@ def prepare(root):
     config.update(model_path=str(model), run_name=output.name, save_path=str(checkpoint_dir),
                   metrics_log_dir=str(output / 'metrics'))
     config['task'].update(base_url=controller, fallback_base_url=controller)
+    if reviewed_indices:
+        config['group_name'] = ('qwen3vl-osworld-ppo-reviewed' if algorithm == 'ppo'
+                                else 'qwen3vl-osworld-original-grpo-reviewed')
     config['dynamic_sampling']['initial_pass_rate_file'] = str(rates)
     path = output / 'training.yaml'
     path.write_text(yaml.safe_dump(config, sort_keys=False))

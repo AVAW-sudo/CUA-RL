@@ -22,8 +22,23 @@
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt screen-after 23593010
 # 主练扩围，等 23622081 导出正式题单后复用已采评分，优先给通过复核的主练难题补采。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt screen-main
+# 按原题失分操作与 CPU 正反例派题，自动复用同一题包的已有回执。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt screen-verified
+# 官方 OSWorld generated_tasks 新题，8 个单卡 rank。首题初态零分且四次试做有分后，同作业继续筛选。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt screen-generated
+# 791 道增量的夜间筛选与 CPU 复核见同目录 AIS_NIGHT.txt。八卡 Entry 如下
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt run
 # 复核使用 CPU。传入正在跑的 screen-expand 作业号，会等待该作业收尾，再核验本轮和历史评分。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt screen-review 23560412
+# 原版 SCALE-CUA GRPO，8 个单卡 rank 共用一条 Entry。默认用 12 月 1 日发布的 195 道已核题（主练 67 道）。
+# 每步 16 个 prompt，各采 8 次，首轮 25 次更新机会。加 --plan 可在 CPU 核对题数和预算。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo
+# PPO 默认使用 verl 的 RayPPOTrainer，16 个 prompt 各采 8 次。原轻量 critic 版本使用 ppo --backend agentrl。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt ppo
+# ppo --smoke 使用真实桌面跑一批 4×4；ppo --plan 仅打印正式预算。
+# 八卡评测同一 checkpoint，分别汇总 OSWorld、ScienceBoard、dev 和 test。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt bench --training-job 训练作业号
+# 单评 dev 可加 --benchmark dev。CPU 预览用 bench --plan。
 # RL 只提交一个作业。支持 8 个单卡 rank，或 1 个八卡实例。所有 rank 使用同一条 Entry。
 # 八个单卡 rank 各启动一个 Ray 节点，默认每个 worker 同时运行 2 个桌面，共 16 路。
 # 可在同一条命令前设置 CUA_RL_DESKTOPS_PER_RANK=4 做 32 路对照。每个 prompt 仍采样 8 次。
@@ -42,6 +57,16 @@ mode=${1:-check}
 if (( $# )); then shift; fi
 
 case "$mode" in
+    bench)
+        export CUA_SFT_DESKTOPS="${CUA_SFT_DESKTOPS:-2}" CUA_SFT_BOOT_MODE="${CUA_SFT_BOOT_MODE:-snapshot-gui}"
+        exec python3 -u "$project/scripts/ais_bench.py" "$@"
+        ;;
+    screen-verified)
+        exec python3 -u "$project/scripts/ais_generated_screen.py" --overnight --main-queue "$project/configs/dataset-screen/main-screen-queue.json" "$@"
+        ;;
+    screen-generated)
+        exec python3 -u "$project/scripts/ais_generated_screen.py" "$@"
+        ;;
     screen-main)
         exec python3 -u "$project/scripts/ais_screen_queue.py" --followup --expand-main --after-review 23622081 "$@"
         ;;
@@ -80,9 +105,15 @@ case "$mode" in
         fi
         exec "$entry" frontier --reuse-from "$frontier_source" --publish-rates "$frontier_rates" "$@"
         ;;
+    ppo|grpo)
+        exec python3 -u "$project/scripts/ais_reviewed_grpo.py" "$@" --algorithm "$mode"
+        ;;
     rl-desktop)
         worker_python="${CUA_WORKER_PYTHON:-$project/../../ENV/conda_envs/test-gpu/bin/python}"
         export CUA_FRONTIER_WARM_GUEST="${CUA_FRONTIER_WARM_GUEST:-1}"
+        if [[ -n "${CUA_GRPO_TRAIN_INDICES:-}" ]]; then
+            set -- --task-indices "$CUA_GRPO_TRAIN_INDICES" "$@"
+        fi
         exec "$worker_python" -u "$project/scripts/ais_desktop_service.py" --rl-worker "$@"
         ;;
     rl|check)
@@ -95,7 +126,7 @@ case "$mode" in
         exec "$entry" train-check "$@"
         ;;
     *)
-        echo 'Usage: bash AIS_ENTRY.txt [sft|frontier|screen|screen-overnight|screen-next|screen-wide|screen-expand|screen-followup|screen-main|screen-after JOB_ID|screen-review JOB_ID|rl-desktop|rl|check]' >&2
+        echo 'Usage: bash AIS_ENTRY.txt [sft|bench|frontier|screen|screen-overnight|screen-next|screen-wide|screen-expand|screen-followup|screen-main|screen-generated|screen-verified|screen-after JOB_ID|screen-review JOB_ID|ppo|grpo|rl-desktop|rl|check]' >&2
         exit 2
         ;;
 esac

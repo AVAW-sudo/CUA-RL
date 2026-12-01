@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# CUA-RL 夜间主练筛选（2026-11-30）
+#
+# 1. 在 AIS 提交一个 8 × 单卡 A100 作业。8 个 rank 的 Entry 都填下面同一行
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt run
+#
+# 2. 在 Notebook / CLI 预览冻结题单（CPU）
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt plan
+#
+# 3. 在 CLI 查最新 generated 作业，也可以在 status 后面指定作业号
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt status
+#
+# 4. CPU 逐题核对已落盘的初态、评分、终止回执和轨迹，输出有成有败的待审题
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt review 23654068
+# 新作业运行中可用同一命令换成新作业号。省略作业号取最新；新作业收尾也会自动执行。
+# 结果在 runs/ais-generated-screen/<作业号>/cpu-review.json，含成功和未满分的轨迹路径。
+# 查看已完成的 80 道主练实质复核（含评分器正反例与逐题结论）
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt decisions
+# 要对照上一次初筛的历史 rl_tasks 证据，可在项目根目录运行
+# awk -F '\t' 'NR == 1 || $1 == "0" || $1 == "1"' runs/dataset-screening/cpu-review-291-20261129/review.tsv | less -S
+#
+# 791 道增量加 1 道已知首题验收，395 道有操作线索的新题先跑。每题先测初态，通过后试做 4 次。
+# 每卡两个桌面，沿用上轮速度预计约 26 小时，建议 AIS 时限设为 36 小时以容纳慢题。
+# 本入口跑完冻结清单和 CPU 回执复核后退出。30 小时以上的难题补采需另行选择通过评分器检查的题。
+# 主练入选还需核验原题失分操作和评分器正反例。正式 GRPO/PPO 仍读取已严核的训练清单。
+# 这台共享机已准备好题包。若迁移到新缓存，请在提交前于项目根目录执行 python3 scripts/build_generated_screen.py --overnight
+
+set -eu
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+mode=${1:-help}
+if (( $# )); then shift; fi
+case "$mode" in
+    decisions) cat "$project/runs/dataset-screening/main-review-20261130/summary.txt" ;;
+    plan)   exec python3 -u "$project/scripts/ais_generated_screen.py" --overnight --plan "$@" ;;
+    run)    exec python3 -u "$project/scripts/ais_generated_screen.py" --overnight "$@" ;;
+    status) exec python3 -u "$project/scripts/review_generated_screen.py" --status "$@" ;;
+    review) exec python3 -u "$project/scripts/review_generated_screen.py" "$@" ;;
+    help|-h|--help) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" ;;
+    *) echo 'Usage: bash AIS_NIGHT.txt {plan|run|decisions|status [JOB_ID]|review [JOB_ID]}' >&2; exit 2 ;;
+esac

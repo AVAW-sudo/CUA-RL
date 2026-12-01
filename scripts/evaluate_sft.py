@@ -117,11 +117,12 @@ def main():
     selected_checkpoint = checkpoint_spec(ROOT, args.checkpoint)
     checkpoint_source = {'repo_id': selected_checkpoint['model_id'], 'revision': selected_checkpoint['model_revision']}
     cfg.update(selected_checkpoint)
-    service_path = ROOT / 'runs' / selected_checkpoint['state_file']
+    service_path = args.service_state or ROOT / 'runs' / selected_checkpoint['state_file']
     if args.ais:
         if not args.service_state:
             parser.error('--ais requires an explicit local inference --service-state')
-        cfg['model_dir'] = str((ROOT.parent.parent / 'MODEL' / Path(cfg['model_dir']).name).resolve())
+        if args.checkpoint != 'reproduced-rl':
+            cfg['model_dir'] = str((ROOT.parent.parent / 'MODEL' / Path(cfg['model_dir']).name).resolve())
     if not args.ais and socket.gethostname() not in cfg['workers']:
         parser.error('Run on worker-0/1')
     if not 1 <= args.workers <= 8:
@@ -134,7 +135,6 @@ def main():
     selected = [tuple(value.split('/')) for value in args.tasks] if args.tasks else official
     if len(set(selected)) != len(selected) or any(t not in official for t in selected):
         parser.error('Tasks must be unique domain/id entries in the official benchmark list')
-    service_path = args.service_state or service_path
     service_path = service_path.resolve()
     state = json.loads(service_path.read_text())
     if args.benchmark == 'scienceboard':
@@ -149,7 +149,7 @@ def main():
         models = json.load(response)['data']
     served_path = cfg['model_dir']
     if args.ais and state.get('served_path'):
-        weights = json.loads((ROOT / 'configs/sft-eval-weights.json').read_text())[args.checkpoint]
+        weights = selected_checkpoint.get('weight_record') or json.loads((ROOT / 'configs/sft-eval-weights.json').read_text())[args.checkpoint]
         if state['model_dir'] != served_path or state.get('weight_sha256') != weights['sha256']:
             raise ValueError('AIS node-local weight identity mismatch')
         served_path = state['served_path']

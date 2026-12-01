@@ -1,0 +1,12 @@
+--- a/scalecua_rl/examples/training/async_trainer.py
++++ b/scalecua_rl/examples/training/async_trainer.py
+@@ -550,7 +550,8 @@
+             generator=train_dataloader_generator,
+         ), n)) for ds in train_datasets]))
+     
+-    wandb.init(project=project_name, name=run_name, group=group_name, config=config)
++    wandb.init(project=config.get("wandb_project", project_name), entity=config.get("wandb_entity"),
++               name=run_name, group=group_name, config=config)
+ 
+     # Setup local metrics logging directory.
+     metrics_date_dir = datetime.now().strftime("%m%d")

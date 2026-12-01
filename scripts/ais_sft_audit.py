@@ -61,7 +61,7 @@ def collect_rank(out, shard, partial=False):
     return results
 
 
-def publish_summary(parent, groups, digest):
+def publish_summary(parent, groups, digest, shards=None):
     records = [parent / f'rank-{rank}' / 'status.json' for rank in range(8)]
     groups_out = {}
     failed_ranks = {}
@@ -72,7 +72,7 @@ def publish_summary(parent, groups, digest):
             return False
         if status['status'] == 'running':
             return False
-        shard = assignment(groups, rank)
+        shard = shards[rank] if shards is not None else assignment(groups, rank)
         if status['plan_sha256'] != digest or status['assignment'] != shard:
             raise ValueError(f'Rank {rank} has a different evaluation plan')
         if status['status'] == 'failed':
@@ -88,6 +88,11 @@ def publish_summary(parent, groups, digest):
         expected = len(groups[key.split('-')[0]])
         summary[key] = {'expected': expected, 'scored': len(scores),
                         'mean_score': sum(scores) / expected if len(scores) == expected else None, 'tasks': rows}
+        if shards is not None:
+            wins = scores.count(1)
+            summary[key].update(coverage=len(scores) / expected, full_credit=wins,
+                                mean_on_scored=sum(scores) / len(scores) if scores else None,
+                                full_credit_rate_on_scored=wins / len(scores) if scores else None)
     report = {'plan_sha256': digest, 'failed_ranks': failed_ranks, 'groups': summary}
     ledger = parent / 'reuse/manifest.json'
     if ledger.is_file():
@@ -132,7 +137,10 @@ def run_shard(source, out, rank, shard, digest, full):
                 checkpointed_profile(target, shard['tasks'], None)
             else:
                 pending.append((profile, profile))
-        if pending:
+        if pending and shard['benchmark'] in ('dev', 'test'):
+            from ais_bench_heldout import run_heldout
+            run_heldout(out, shard, rank)
+        elif pending:
             run_profiles(source, shard['benchmark'], shard['checkpoint'], shard['tasks'], out,
                          pending, per_task=full)
         results = collect_rank(out, shard)

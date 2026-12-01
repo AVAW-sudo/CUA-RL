@@ -1,0 +1,21 @@
+# Overrides on the reviewed eight-GPU SCALE-CUA configuration.
+first_step_ratio: 1.0
+advantage:
+  adv_estimator: gae
+  gamma: 1.0
+  lam: 0.999
+loss:
+  clip_ratio_high: 0.2
+  clip_ratio_c: null
+critic:
+  feature_width: 64
+  hidden_size: 64
+  lr: 0.0003
+  value_clip: 0.2
+  minibatch_tokens: 2048
+  epochs: 2
+  grad_clip: 1.0
+  seed: 42
+actor:
+  zero_weight_dp_padding: true
+actor_epochs: 2

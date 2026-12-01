@@ -43,9 +43,15 @@ def main():
     parser.add_argument('--worker-port', type=int, default=18521)
     parser.add_argument('--controller-url', help='Register only a worker with this job controller')
     parser.add_argument('--task-indices', type=Path, help='Serve this subset of the OSWorld research training split')
+    parser.add_argument('--eval-split', choices=['dev', 'test'], help='Register held-out RL tasks for evaluation')
+    parser.add_argument('--generated-data', type=Path, help='Unpacked generated-task screening batch')
     parser.add_argument('--concurrency', type=int, choices=range(1, 33), metavar='1..32')
     parser.add_argument('--ready-file', type=Path, help='Publish the controller address after worker registration')
     args = parser.parse_args()
+    if args.generated_data and (args.rl_worker or args.task_indices is None):
+        parser.error('--generated-data requires a screening task list')
+    if args.eval_split and (args.rl_worker or args.generated_data or not args.task_indices):
+        parser.error('--eval-split requires a dedicated evaluation worker and task indices')
     if args.rl_worker:
         args.advertise_host = (args.advertise_host or os.getenv('POD_IP')
                                or socket.gethostbyname(socket.gethostname()))
@@ -74,13 +80,27 @@ def main():
     print(f'AIS desktop service: {run}', flush=True)
     expected = set(json.loads((ROOT / 'configs/original-pilot/train-indices.json').read_text()))
     examples = ROOT / 'configs/original-pilot/train-examples.json'
+    subset = 'rl_tasks'
+    mixed = False
     if args.task_indices is not None:
         selected = json.loads(args.task_indices.read_text())
-        catalogue = json.loads((ROOT / 'configs/research-splits/train-examples.json').read_text())
+        if args.generated_data is not None:
+            subset = 'generated_tasks'
+            data = args.generated_data.resolve(strict=True)
+            catalogue = {}
+            for row in json.loads((data / 'roster.json').read_text()):
+                catalogue.setdefault(row['app'], []).append(row['task_index'])
+        elif args.rl_worker:
+            from ais_reviewed_tasks import training_catalogue
+            catalogue, approved = training_catalogue()
+            mixed = any(i in approved['tasks'] for i in selected)
+        else:
+            split = args.eval_split or 'train'
+            catalogue = json.loads((ROOT / f'configs/research-splits/{split}-examples.json').read_text())
         expected = set(selected)
         groups = {app: [i for i in ids if i in expected] for app, ids in catalogue.items()}
         if not expected or len(expected) != len(selected) or sum(map(len, groups.values())) != len(expected):
-            raise ValueError('Screening requires unique task IDs from the research training split')
+            raise ValueError('Expected unique task IDs from the selected split')
         examples = run / 'examples.json'
         save(examples, groups)
     config = yaml.safe_load((ROOT / 'configs/osworld-pilot-worker.yaml').read_text())
@@ -109,6 +129,9 @@ def main():
     try:
         with ExitStack() as stack:
             scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='cua-worker-')))
+            if mixed:
+                from ais_reviewed_tasks import mixed_worker_data
+                data = mixed_worker_data(scratch / 'reviewed', data, groups, approved)
             if os.getenv('CUA_FRONTIER_WARM_GUEST') == '1':
                 from ais_vm_check import build_sft_template
                 from ais_verifier import prepare_guest_verifier
@@ -131,8 +154,8 @@ def main():
                 fixtures, status['setup_assets_cache'] = stage_runtime(fixture_manifest, 'fixtures')
                 task_cache = str(fixtures / 'tasks')
             params.update(images_dir=str(base.parent), ais_image=str(base), ais_audit=str(run / 'vms'),
-                          data_path=str(data / 'osworld/rl_tasks'), examples_path=str(examples),
-                          judge_functions_path=str(data / 'osworld/judge_functions/rl_tasks'),
+                          data_path=str(data / 'osworld' / subset), examples_path=str(examples),
+                          judge_functions_path=str(data / 'osworld/judge_functions' / subset),
                           cache_dir=task_cache or str(scratch / 'cache'), record_dir=str(run / 'records'))
             cfg = run / 'worker.yaml'
             cfg.write_text(yaml.safe_dump(config, sort_keys=False))

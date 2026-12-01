@@ -27,6 +27,12 @@ parser.add_argument('--run-name', help='Stable run name enables checkpoint resum
 parser.add_argument('--save-final', action='store_true', help='Export the final update even when it is not a save_interval multiple')
 args = parser.parse_args()
 if args.ais_pilot:
+    if os.getenv('CUA_RL_BACKEND') == 'verl':
+        from ais_verl_ppo import OVERLAY
+        driver = ROOT / 'scripts/ais_verl_ppo.py'
+        paths = [str(OVERLAY), str(driver.parent), os.getenv('PYTHONPATH', '')]
+        os.environ['PYTHONPATH'] = os.pathsep.join(filter(None, paths))
+        os.execv(sys.executable, [sys.executable, '-u', str(driver)])
     from ais_pilot import prepare
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     ais_config = prepare(ROOT)
@@ -43,7 +49,6 @@ if args.ais_pilot:
         prom_dir.mkdir()
         os.environ['PROMETHEUS_MULTIPROC_DIR'] = str(prom_dir)
     os.environ['CUA_STRICT_OSWORLD_REWARDS'] = '1'
-    os.environ.setdefault('WANDB_MODE', 'disabled')
     os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
 elif socket.gethostname() != 'research-a-worker-1':
     parser.error('This bring-up launcher is scoped to worker-1')
@@ -59,7 +64,7 @@ if not args.ais_pilot and not args.child:
     prometheus = ROOT / 'runs/prometheus' / str(os.getpid())
     prometheus.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpus, LD_LIBRARY_PATH=library_path(cfg),
-               OMP_NUM_THREADS='4', MKL_NUM_THREADS='4', OPENBLAS_NUM_THREADS='1', WANDB_MODE='disabled',
+               OMP_NUM_THREADS='4', MKL_NUM_THREADS='4', OPENBLAS_NUM_THREADS='1',
                TOKENIZERS_PARALLELISM='false', PYTHONUNBUFFERED='1', HF_HUB_OFFLINE='1',
                NO_PROXY='127.0.0.0/8,localhost,.training.svc.cluster.local', NCCL_DEBUG='WARN',
                RAY_ADDRESS='local', RAY_USAGE_STATS_ENABLED='0', VLLM_NO_USAGE_STATS='1',
@@ -83,10 +88,15 @@ assert len(gpu_ids) == config['num_gpu_per_mach'], 'GPU allocation must match th
 # A short local temp path avoids UNIX socket length limits and any shared Ray session.
 ray_tmp = '/tmp/cua-rl-ray-' + str(os.getuid()) + '-' + str(os.getpid())
 worker_keys = ('LD_LIBRARY_PATH', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
-               'WANDB_MODE', 'TOKENIZERS_PARALLELISM', 'PYTHONUNBUFFERED', 'HF_HUB_OFFLINE', 'NO_PROXY',
+               'TOKENIZERS_PARALLELISM', 'PYTHONUNBUFFERED', 'HF_HUB_OFFLINE', 'NO_PROXY',
                'NCCL_DEBUG', 'CUA_STRICT_OSWORLD_REWARDS', 'VLLM_NO_USAGE_STATS', 'PROMETHEUS_MULTIPROC_DIR',
                'TRITON_PTXAS_PATH', 'PYTHONFAULTHANDLER')
 worker_env = {key: os.environ[key] for key in worker_keys if key in os.environ}
+worker_env['WANDB_MODE'] = 'disabled'
+is_ppo = config.get('advantage', {}).get('adv_estimator') == 'gae' and 'critic' in config
+if is_ppo:
+    worker_env['CUA_PPO_STRICT_TRAJECTORIES'] = '1'
+    worker_env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(ROOT / 'scripts'), os.getenv('PYTHONPATH'))))
 distributed = os.getenv('CUA_DISTRIBUTED_RUN') if args.ais_pilot else None
 if not args.ais_pilot:
     worker_env.update({key: os.environ[key] for key in ('VLLM_CACHE_ROOT', 'TRITON_CACHE_DIR') if key in os.environ})
@@ -101,6 +111,12 @@ else:
              resources={'big_mem': 32}, include_dashboard=False, object_store_memory=8 * 1024**3,
              _temp_dir=ray_tmp, runtime_env=runtime_env)
 try:
+    if args.ais_pilot or args.config != 'configs/qwen3vl-osworld-local-1step.yaml':
+        from rl_tracking import configure_tracking
+        directory = report_path.parent if args.ais_pilot else ROOT / 'runs' / 'wandb-tracking' / config['run_name']
+        configure_tracking(ROOT, directory, config)
+    else:
+        os.environ.setdefault('WANDB_MODE', 'disabled')
     source = ROOT / 'SCALE-CUA/scalecua_rl/examples/training/async_trainer.py'
     trainer_source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
     if args.save_final:
@@ -120,8 +136,13 @@ try:
     logs = list(Path(config['metrics_log_dir']).glob('*/' + config['run_name'] + '/train_metrics.jsonl'))
     rows = [json.loads(line) for log in logs for line in log.read_text().splitlines() if line.strip()]
     updates = [row for row in rows if 'actor/grad_norm' in row]
-    valid_updates = bool(updates) and all(math.isfinite(float(row['actor/grad_norm'])) for row in updates)
-    nonzero_updates = sum(float(row['actor/grad_norm']) > 0 for row in updates)
+    if is_ppo:
+        actor_norms = [float(row[f'ppo/epoch_{epoch}_grad_norm']) for row in updates
+                       for epoch in range(1, config['actor_epochs'] + 1)]
+    else:
+        actor_norms = [float(row['actor/grad_norm']) for row in updates]
+    valid_updates = bool(actor_norms) and all(math.isfinite(v) for v in actor_norms)
+    nonzero_updates = sum(v > 0 for v in actor_norms)
     report = {'passed': valid_updates and nonzero_updates > 0, 'execution_completed': True, 'updates': updates, 'run_name': config['run_name'],
               'scope': ('AIS original GRPO pilot with a dedicated OSWorld worker' if args.ais_pilot
                         else 'Original algorithm with explicitly recorded public-agent and TCG resource adaptations'),
@@ -130,11 +151,27 @@ try:
               'metrics_files': [str(log) for log in logs], 'config': args.config,
               'nonzero_gradient_updates': nonzero_updates,
               'effective_group_fraction': [row.get('rl/overall/effective_uids') for row in updates]}
+    if args.ais_pilot and os.getenv('CUA_GRPO_TRAIN_INDICES'):
+        report.update(scope='AIS original SCALE-CUA GRPO on reviewed OSWorld training tasks',
+                      train_indices=os.environ['CUA_GRPO_TRAIN_INDICES'],
+                      initial_pass_rates=config['dynamic_sampling']['initial_pass_rate_file'])
     if args.ais_pilot:
         from ais_pilot import final_checkpoint
         checkpoint = final_checkpoint(Path(report['checkpoint_root']), config['max_steps'] - 1,
                                       config['actor']['tensor_model_parallel_size'])
         report.update(checkpoint_saved=True, final_checkpoint=str(checkpoint))
+        if is_ppo:
+            report.update(actor_optimizer_steps=len(actor_norms),
+                          attempted_episodes=sum(row['ppo/attempted_episodes'] for row in rows),
+                          usable_episodes=sum(row['ppo/usable_episodes'] for row in rows))
+            report['scope'] = 'AIS on-policy token PPO with a frozen-reference feature critic on reviewed OSWorld tasks'
+            critic_path = checkpoint / 'critic.pt'
+            if not critic_path.is_file() or not critic_path.stat().st_size:
+                raise ValueError(f'Missing final PPO critic checkpoint: {critic_path}')
+            critic_norms = [float(row['critic/grad_norm']) for row in updates]
+            if not all(math.isfinite(v) for v in critic_norms) or not any(v > 0 for v in critic_norms):
+                raise ValueError('PPO finished without finite, nonzero critic updates')
+            report['critic_checkpoint'] = str(critic_path)
         if distributed:
             report['placement'] = json.loads((Path(distributed) / 'placement.json').read_text())
         else:
@@ -146,7 +183,7 @@ try:
     if not nonzero_updates:
         raise RuntimeError('Trainer completed but every gradient was zero; this is not an effective learning baseline')
 except Exception as exc:
-    failure = {'passed': False, 'run_name': config['run_name'], 'error': str(exc), 'scope': 'Original GRPO execution'}
+    failure = {'passed': False, 'run_name': config['run_name'], 'error': str(exc), 'scope': 'PPO execution' if is_ppo else 'Original GRPO execution'}
     if report_path.exists():
         previous = json.loads(report_path.read_text())
         if previous.get('run_name') == config['run_name']:
