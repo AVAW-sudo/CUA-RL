@@ -1,4 +1,4 @@
-"""Launch GRPO or token PPO on the same frozen, reviewed OSWorld training manifest."""
+"""Launch GRPO, token PPO or Turn-PPO on the same reviewed OSWorld training manifest."""
 import argparse
 from collections import Counter
 import errno
@@ -87,17 +87,32 @@ def training_config(root, pilot, algorithm, task_count=None, smoke=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--algorithm', choices=('ppo', 'grpo'), default='grpo')
+    parser.add_argument('--algorithm', choices=('ppo', 'grpo', 'turn-ppo'), default='grpo')
     parser.add_argument('--backend', choices=('verl', 'agentrl'), help='PPO defaults to verl. GRPO uses AgentRL.')
     parser.add_argument('--reviewed', type=Path, default=DEFAULT, help='Published reviewed OSWorld training JSONL')
     parser.add_argument('--plan', action='store_true', help='Validate the dataset and show the budget on CPU')
-    parser.add_argument('--smoke', action='store_true', help='PPO: one real eight-GPU batch of 4 prompts x 4 rollouts')
+    budget = parser.add_mutually_exclusive_group()
+    budget.add_argument('--smoke', action='store_true', help='PPO: one real eight-GPU batch of 4 prompts x 4 rollouts')
+    budget.add_argument('--timing-trial', action='store_true', help='Native verl PPO: train for three full-sized batches and save')
     args = parser.parse_args()
-    backend = args.backend or ('verl' if args.algorithm == 'ppo' else 'agentrl')
+    is_ppo = args.algorithm in ('ppo', 'turn-ppo')
+    turn_ppo = args.algorithm == 'turn-ppo'
+    backend = args.backend or ('verl' if is_ppo else 'agentrl')
+    if turn_ppo:
+        if backend != 'verl':
+            parser.error('Turn-PPO requires the verl backend')
+        # The default plan describes the distributed AIS allocation. A single
+        # eight-GPU host starts one local OSWorld service with all 16 slots.
+        ranks = int(os.getenv('WORLD_SIZE', '8' if args.plan else '1'))
+        if ranks not in (1, 8):
+            parser.error('Turn-PPO needs eight single-GPU ranks or one eight-GPU host')
+        os.environ.update(CUA_RL_DESKTOPS_PER_RANK=str(16 // ranks), WANDB_MODE='online')
     if args.algorithm == 'grpo' and backend != 'agentrl':
         parser.error('The SCALE-CUA GRPO baseline uses AgentRL')
-    if args.smoke and args.algorithm != 'ppo':
+    if args.smoke and not is_ppo:
         parser.error('--smoke is available for ppo')
+    if args.timing_trial and backend != 'verl':
+        parser.error('--timing-trial requires ppo with the verl backend')
     pilot = json.loads((ROOT / 'configs/original-rl-pilot-pipeline.json').read_text())
     from ais_reviewed_tasks import training_catalogue
     groups, generated = training_catalogue()
@@ -110,7 +125,8 @@ def main():
     if args.plan:
         if backend == 'verl':
             from ais_verl_ppo import plan
-            print(json.dumps(dict(plan(len(rates), args.smoke), dataset_sha256=hashlib.sha256(source).hexdigest()), indent=2))
+            print(json.dumps(dict(plan(len(rates), args.smoke, timing_trial=args.timing_trial, turn_ppo=turn_ppo),
+                                  dataset_sha256=hashlib.sha256(source).hexdigest()), indent=2))
             return
         config = training_config(ROOT, pilot, args.algorithm, len(rates), args.smoke)
         print(json.dumps({'model': Path(config['model_path']).name, 'advantage': config['advantage']['adv_estimator'],
@@ -123,11 +139,12 @@ def main():
         return
     if backend == 'verl':
         from ais_verl_ppo import OVERLAY, recipe
-        recipe(len(rates), args.smoke)
+        recipe(len(rates), args.smoke, timing_trial=args.timing_trial, turn_ppo=turn_ppo)
         if not (OVERLAY / 'verl-0.8.0.dist-info/METADATA').is_file():
             parser.error(f'Missing {OVERLAY}. Install configs/verl-ppo-080-requirements.txt as described in AIS_USAGE.md.')
     inputs = freeze_inputs(ROOT / 'runs/ais-grpo-inputs', source, pilot['task_name'], rates)
     os.environ.update(CUA_RL_ALGORITHM=args.algorithm, CUA_RL_BACKEND=backend, CUA_PPO_SMOKE=str(int(args.smoke)),
+                      CUA_PPO_TIMING_TRIAL=str(int(args.timing_trial)),
                       CUA_GRPO_TRAIN_INDICES=str(inputs / 'train-indices.json'),
                       CUA_FRONTIER_RATES=str(inputs / 'initial_pass_rates.json'))
     os.execlp('bash', 'bash', str(ROOT / 'AIS_ENTRY.txt'), 'rl')

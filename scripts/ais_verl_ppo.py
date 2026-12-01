@@ -11,8 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = ROOT.parents[1] / 'ENV/cua-verl-080-overlay'
 
 
-def recipe(task_count, smoke):
+def recipe(task_count, smoke, *, timing_trial=False, turn_ppo=False):
     cfg = yaml.safe_load((ROOT / 'configs/verl-osworld-ppo.yaml').read_text())
+    if turn_ppo:
+        cfg['algorithm']['adv_estimator'] = 'turn_gae'
+        cfg['actor_rollout_ref']['actor']['policy_loss'] = {'loss_mode': 'turn_ppo'}
+        # HFModelConfig imports this in the actor process before its first PPO update.
+        cfg['actor_rollout_ref']['model']['external_lib'] = 'verl_turn_ppo'
     prompts = min(4 if smoke else cfg['data']['train_batch_size'], task_count)
     n = 4 if smoke else cfg['actor_rollout_ref']['rollout']['n']
     if smoke and prompts % 2:
@@ -24,32 +29,39 @@ def recipe(task_count, smoke):
     cfg['actor_rollout_ref']['rollout']['n'] = n
     if smoke:
         cfg['trainer'].update(total_training_steps=1, save_freq=1)
+    elif timing_trial:
+        cfg['trainer'].update(total_training_steps=3, save_freq=3)
     return cfg
 
 
-def plan(task_count, smoke):
-    cfg = recipe(task_count, smoke)
+def plan(task_count, smoke, *, timing_trial=False, turn_ppo=False):
+    cfg = recipe(task_count, smoke, timing_trial=timing_trial, turn_ppo=turn_ppo)
     actor = cfg['actor_rollout_ref']['actor']
     critic = cfg['critic']
     return dict(backend='verl 0.8.0 RayPPOTrainer', model='THUDM-ScaleCUA-qwen3-vl-osworld-sft',
-                advantage='gae', frontier=False, sampling='shuffle, seed 42',
+                advantage=cfg['algorithm']['adv_estimator'], frontier=False, sampling='shuffle, seed 42',
+                logger=cfg['trainer']['logger'], wandb_project=cfg['trainer']['project_name'],
+                **({'desktop_slots': 16, 'wandb_mode': 'online'} if turn_ppo else {}),
+                policy_loss=actor.get('policy_loss', {}).get('loss_mode', 'vanilla'),
                 rollout_manager=cfg['actor_rollout_ref']['rollout']['agent']['agent_loop_manager_class'],
+                desktops_per_rank=int(os.getenv('CUA_RL_DESKTOPS_PER_RANK', '2')),
                 prompts_per_step=cfg['data']['train_batch_size'], rollouts_per_prompt=cfg['actor_rollout_ref']['rollout']['n'],
                 update_opportunities=cfg['trainer']['total_training_steps'], actor_epochs=actor['ppo_epochs'],
                 actor_lr=actor['optim']['lr'], actor_clip=[actor['clip_ratio_low'], actor['clip_ratio_high']],
                 critic='FSDP2 Qwen3-VL with a scalar value head', critic_epochs=critic['ppo_epochs'],
-                critic_lr=critic['optim']['lr'], critic_clip=critic['cliprange_value'], gae=cfg['algorithm'],
+                critic_lr=critic['optim']['lr'], critic_clip=None if turn_ppo else critic['cliprange_value'], gae=cfg['algorithm'],
+                critic_target='discounted return per turn' if turn_ppo else 'token GAE return',
                 save_every=cfg['trainer']['save_freq'])
 
 
-def compose_config(ids, directory, model, controller, nodes, gpus_per_node, slots, smoke):
+def compose_config(ids, directory, model, controller, nodes, gpus_per_node, slots, smoke, *, timing_trial=False, turn_ppo=False):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from hydra import compose, initialize_config_module
     from omegaconf import OmegaConf
     from verl.utils.config import validate_config
 
-    settings = recipe(len(ids), smoke)
+    settings = recipe(len(ids), smoke, timing_trial=timing_trial, turn_ppo=turn_ppo)
     settings['trainer'].update(nnodes=nodes, n_gpus_per_node=gpus_per_node, experiment_name=directory.name,
                                default_local_dir=str(directory / 'checkpoints'))
     task_path = directory / 'tasks.parquet'
@@ -101,12 +113,13 @@ def main():
     from ais_vm_check import save
     from rl_tracking import configure_tracking
     from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
-    from verl_osworld_trainer import OSWorldTaskRunner
+    from verl_osworld_trainer import OSWorldTaskRunner, OSWorldTurnTaskRunner
 
     if importlib.metadata.version('verl') != '0.8.0':
         raise RuntimeError('The OSWorld Agent Loop requires verl 0.8.0')
     ids = json.loads(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).read_text())
     smoke = os.getenv('CUA_PPO_SMOKE') == '1'
+    timing_trial = os.getenv('CUA_PPO_TIMING_TRIAL') == '1'
     distributed = os.getenv('CUA_DISTRIBUTED_RUN')
     nodes, per_node = (8, 1) if distributed else (1, 8)
     if torch.cuda.device_count() != per_node:
@@ -116,18 +129,25 @@ def main():
     endpoint = os.getenv('CUA_CONTROLLER_URL')
     if not endpoint:
         endpoint = local_controller(Path(os.environ['CUA_LOCAL_DESKTOP_DIR']))
+    turn_ppo = os.getenv('CUA_RL_ALGORITHM') == 'turn-ppo'
     slots = nodes * int(os.getenv('CUA_RL_DESKTOPS_PER_RANK', '2'))
+    if turn_ppo and (slots != 16 or os.getenv('WANDB_MODE') != 'online'):
+        raise ValueError('The Turn-PPO job requires 16 desktop slots and online W&B')
     parent = Path(os.getenv('CUA_CHECKPOINT_DIR', ROOT / 'runs/ais'))
     parent.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix='verl-ppo-smoke-' if smoke else 'verl-ppo-', dir=parent)).resolve()
+    label = 'turn-ppo' if turn_ppo else 'ppo'
+    prefix = f'verl-{label}-smoke-' if smoke else f'verl-{label}-'
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve()
     directory.chmod(0o755)
-    cfg = compose_config(ids, directory, model, endpoint, nodes, per_node, slots, smoke)
+    cfg = compose_config(ids, directory, model, endpoint, nodes, per_node, slots, smoke, timing_trial=timing_trial, turn_ppo=turn_ppo)
     report = directory / 'training.json'
-    result = dict(passed=False, backend='verl', stage='startup', manifest=str(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).with_name('reviewed.jsonl')))
+    result = dict(passed=False, backend='verl', algorithm=label, stage='startup', requested_desktop_slots=slots,
+                  training_batches=cfg.trainer.total_training_steps,
+                  manifest=str(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).with_name('reviewed.jsonl')))
     save(report, result)
     if distributed:
         save(Path(distributed) / 'trainer.json', {'report': str(report), 'config': str(directory / 'config.yaml')})
-    print(f'Native verl PPO | {nodes} x {per_node} GPUs | {len(ids)} reviewed tasks | {directory}', flush=True)
+    print(f'Native verl {label} | {nodes} x {per_node} GPUs | {len(ids)} reviewed tasks | {directory}', flush=True)
     runtime = get_ppo_ray_runtime_env()
     runtime['env_vars'].update(PYTHONPATH=os.environ['PYTHONPATH'], TOKENIZERS_PARALLELISM='false')
     try:
@@ -136,7 +156,8 @@ def main():
         os.environ['WANDB_ENTITY'] = 'wangjing07'
         result['stage'] = 'training'
         save(report, result)
-        OSWorldTaskRunner().run(cfg)
+        runner = OSWorldTurnTaskRunner() if turn_ppo else OSWorldTaskRunner()
+        runner.run(cfg)
         final = directory / 'checkpoints' / f'global_step_{cfg.trainer.total_training_steps}'
         hf = final_actor(final, nodes * per_node)
         result.update(passed=True, stage='finished', final_checkpoint=str(hf))

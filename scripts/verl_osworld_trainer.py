@@ -48,3 +48,29 @@ class OSWorldTaskRunner(TaskRunner):
     def add_critic_worker(self, config):
         super().add_critic_worker(config)
         self.role_worker_mapping[Role.Critic] = ray.remote(OSWorldCriticWorker)
+
+
+class TurnCriticWorker(OSWorldCriticWorker):
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_loss_fn(self, loss_fn):
+        from verl_turn_ppo import turn_value_loss
+        super().set_loss_fn(turn_value_loss)
+
+
+class OSWorldTurnTaskRunner(OSWorldTaskRunner):
+    def add_critic_worker(self, config):
+        super().add_critic_worker(config)
+        self.role_worker_mapping[Role.Critic] = ray.remote(TurnCriticWorker)
+
+    def run(self, config):
+        from verl.trainer.ppo import ray_trainer
+        from verl_turn_ppo import compute_turn_advantage
+
+        # verl 0.8's generic advantage registry omits critic values. Install the
+        # adapter only for this dedicated driver while the native fit loop runs.
+        original = ray_trainer.compute_advantage
+        try:
+            ray_trainer.compute_advantage = compute_turn_advantage
+            return super().run(config)
+        finally:
+            ray_trainer.compute_advantage = original

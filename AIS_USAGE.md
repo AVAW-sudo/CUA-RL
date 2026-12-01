@@ -31,6 +31,16 @@ PYTHONPATH="$(realpath ../../ENV/cua-verl-080-overlay):$PWD/scripts" \
   ../../ENV/cua-rl-ais-cu129/bin/ais-python scripts/runtime_env.py scripts/smoke_verl_ppo.py
 ```
 
+### Turn-PPO
+
+八个单卡 AIS 实例共用同一条 Entry，每个实例启动两个桌面。用 `bash AIS_ENTRY.txt turn-ppo --plan` 可查看正式题单的 SHA-256 和预算。
+
+```bash
+bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt turn-ppo
+```
+
+每批 16 题，每题采 8 条轨迹，训练 25 批，每 5 批存盘。每个 GUI 回复开始前估计一次状态价值，按轮计算 GAE，用整段回复的新旧对数概率之差求和后计算 PPO 比率。critic 拟合每轮的折扣回报，actor 保留普通 PPO 的参考策略 KL 正则。训练 driver 在线记录到 `wangjing07/cua-rl`，run 名与 `runs/ais/verl-turn-ppo-*` 输出目录同名。[Turn-PPO 论文表 1 与公式 2](https://aclanthology.org/2026.findings-eacl.328.pdf#page=4)
+
 ## RL 实验记录与 checkpoint 评测
 
 正式 `ppo`、`grpo` 和 `rl` 作业由训练 driver 创建一个 W&B run，每个训练 step 上报训练器已有的指标，包括 reward、梯度范数、吞吐量和耗时。run 名和本次训练输出目录同名。driver 从项目根目录的 `WANDB_API_KEY.txt` 读取凭据，Git 已忽略该文件。AgentRL 的逐步指标也保存在本次训练目录的 `metrics/` 下。verl 写入作业日志和 W&B。[W&B 项目](https://wandb.ai/wangjing07/cua-rl)

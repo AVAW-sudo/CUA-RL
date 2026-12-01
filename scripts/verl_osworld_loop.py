@@ -44,8 +44,9 @@ class OSWorldAgentLoop(AgentLoopBase):
     # AgentLoopWorker creates one object per trajectory in the same event loop.
     slots = None
 
-    def __init__(self, *args, controller, task_name, task_kwargs, concurrency, **kwargs):
+    def __init__(self, *args, controller, task_name, task_kwargs, concurrency, max_tokens_per_turn=4096, **kwargs):
         super().__init__(*args, **kwargs)
+        self.max_tokens_per_turn = max_tokens_per_turn
         self.controller = controller
         self.task_name = task_name
         self.task_kwargs = OmegaConf.to_container(task_kwargs, resolve=True) if OmegaConf.is_config(task_kwargs) else dict(task_kwargs)
@@ -87,7 +88,7 @@ class OSWorldAgentLoop(AgentLoopBase):
                 before = time.monotonic()
                 output = await self.server_manager.generate(
                     request_id=request, prompt_ids=initial + resp, image_data=images or None,
-                    sampling_params=dict(sampling_params, logprobs=True, max_tokens=min(4096, budget)))
+                    sampling_params=dict(sampling_params, logprobs=True, max_tokens=min(self.max_tokens_per_turn, budget)))
                 gen_time += time.monotonic() - before
                 ids, probs = output.token_ids, output.log_probs
                 if not ids or output.stop_reason == 'aborted' or len(ids) > budget or probs is None or len(ids) != len(probs):

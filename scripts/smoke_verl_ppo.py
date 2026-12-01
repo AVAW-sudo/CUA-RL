@@ -1,4 +1,5 @@
 """Run one native GPU PPO update with a small Qwen3-VL and two recorded desktop outcomes."""
+import argparse
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -26,7 +27,7 @@ def tiny_checkpoint(source, output):
     AutoProcessor.from_pretrained(source).save_pretrained(output)
 
 
-def desktop_fixture():
+def desktop_fixture(turns=1):
     from PIL import Image
 
     pixels = BytesIO()
@@ -35,16 +36,24 @@ def desktop_fixture():
         image.save(pixels, 'PNG')
     url = 'data:image/png;base64,' + base64.b64encode(pixels.getvalue()).decode()
 
+    remaining = {}
+
     class Controller(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if self.path == '/api/start_sample':
                 sid = payload['custom_task']['index']
+                remaining[sid] = turns
                 content = [{'type': 'image_url', 'image_url': {'url': url}}, {'type': 'text', 'text': 'Freeze a row.'}]
                 observation = {'messages': [{'role': 'user', 'content': content}], 'tools': []}
             elif self.path == '/api/interact':
                 sid = self.headers['session_id']
-                observation = {'finish': True, 'status': 'completed', 'reward': float(sid == 'task0'), 'messages': []}
+                remaining[sid] -= 1
+                if remaining[sid]:
+                    observation = {'finish': False, 'messages': [{'role': 'user', 'content': [
+                        {'type': 'image_url', 'image_url': {'url': url}}, {'type': 'text', 'text': 'Continue.'}]}]}
+                else:
+                    observation = {'finish': True, 'status': 'completed', 'reward': float(sid == 'task0'), 'messages': []}
             else:
                 self.send_error(404)
                 return
@@ -76,26 +85,39 @@ def verify_update(run):
 def main():
     import ray
     from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
-    from verl_osworld_trainer import OSWorldTaskRunner
+    from verl_osworld_trainer import OSWorldTaskRunner, OSWorldTurnTaskRunner
+    import yaml
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--turn-ppo', action='store_true')
+    turn_ppo = parser.parse_args().turn_ppo
 
     run = Path(tempfile.mkdtemp(prefix='cua-verl-smoke-'))
     print(f'Native verl smoke artifacts | {run}', flush=True)
     tiny_checkpoint(ROOT.parents[1] / 'MODEL/THUDM-ScaleCUA-qwen3-vl-osworld-sft', run / 'model')
-    with desktop_fixture() as controller:
+    with desktop_fixture(2 if turn_ppo else 1) as controller:
         threading.Thread(target=controller.serve_forever, daemon=True).start()
         try:
             endpoint = f'http://127.0.0.1:{controller.server_port}/api'
-            cfg = compose_config(['task0', 'task1'], run, run / 'model', endpoint, 1, 1, 1, True)
+            cfg = compose_config(['task0', 'task1'], run, run / 'model', endpoint, 1, 1, 1, True, turn_ppo=turn_ppo)
             cfg.trainer.logger = ['console']
             cfg.data.max_prompt_length, cfg.data.max_response_length = 256, 24
             rollout = cfg.actor_rollout_ref.rollout
             rollout.n, rollout.max_model_len, rollout.max_num_batched_tokens = 1, 280, 256
+            if turn_ppo:
+                cfg.data.max_response_length = 256
+                rollout.max_model_len = 512
+                agent_path = run / 'agent.yaml'
+                agents = yaml.safe_load(agent_path.read_text())
+                agents[0]['max_tokens_per_turn'] = 8
+                agent_path.write_text(yaml.safe_dump(agents))
             rollout.gpu_memory_utilization = 0.28
             runtime = get_ppo_ray_runtime_env()
             runtime['env_vars'].update(PYTHONPATH=os.environ['PYTHONPATH'], WANDB_MODE='disabled')
             ray.init(address='local', include_dashboard=False, num_cpus=8, _temp_dir=str(run / 'ray'),
                      object_store_memory=750 * 2**20, runtime_env=runtime)
-            OSWorldTaskRunner().run(cfg)
+            runner = OSWorldTurnTaskRunner() if turn_ppo else OSWorldTaskRunner()
+            runner.run(cfg)
             verify_update(run)
         finally:
             ray.shutdown()
