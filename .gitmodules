@@ -1,0 +1,4 @@
+[submodule "third_party/verl"]
+	path = third_party/verl
+	url = https://github.com/AVAW-sudo/verl.git
+	branch = cua-rl-v0.8.0

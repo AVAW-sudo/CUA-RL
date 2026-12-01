@@ -1,5 +1,4 @@
-# Overlay for the shared cua-rl-ais-cu129 interpreter, installed with --no-deps.
-verl==0.8.0
+# Dependencies for third_party/verl in the shared AIS interpreter, installed with --no-deps.
 torchdata==0.11.0
 tensordict==0.10.0
 hydra-core==1.3.2

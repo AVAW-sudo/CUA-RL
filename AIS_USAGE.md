@@ -13,20 +13,22 @@
 
 ## verl PPO
 
-八卡共用一条 Entry。首次验证用 `bash AIS_ENTRY.txt ppo --smoke`，正式 25 批用 `bash AIS_ENTRY.txt ppo`。原有轻量 critic 可用 `ppo --backend agentrl`。三者的预算都能先用 `--plan` 查看。verl 使用独立 Python 包目录，与已验证的 AIS CUDA 环境共用 PyTorch 和 vLLM。共享目录已准备好。新环境从项目根目录运行以下命令安装到一个新目录。AIS 节点须能读取该目录。
+八卡共用一条 Entry。首次验证用 `bash AIS_ENTRY.txt ppo --smoke`，正式 25 批用 `bash AIS_ENTRY.txt ppo`。原有轻量 critic 可用 `ppo --backend agentrl`。三者的预算都能先用 `--plan` 查看。PPO 和 Turn-PPO 的 driver 与 Ray worker 都从 `third_party/verl` 加载框架，使用 AIS 环境中的 PyTorch 和 vLLM。主仓库锁定了含多模态位置编码修正的 fork 提交。新环境在项目根目录初始化子模块，再将额外 Python 依赖装入所有 AIS 节点可读的共享目录。
 
 ```bash
+git submodule update --init -- third_party/verl
 PIP_CONFIG_FILE=/dev/null ../../ENV/cua-rl-ais-cu129/bin/ais-python -m pip install \
   --no-deps --target ../../ENV/cua-verl-080-overlay -r configs/verl-ppo-080-requirements.txt
-patch --batch -d ../../ENV/cua-verl-080-overlay -p1 < patches/verl-080-mrope.patch
 ```
+
+修改框架时，在子模块内切到开发分支 `cua-rl-v0.8.0`，提交并推送到 fork，然后回主仓库用 `git add third_party/verl` 提交并推送新的子模块指针。其他训练节点检出主仓库后运行上面的 `git submodule update` 即可复现对应版本。[verl 开发分支](https://github.com/AVAW-sudo/verl/tree/cua-rl-v0.8.0)
 
 8 个单卡 rank 共用一个 Ray 集群，rank 0 的 driver 使用原生 verl 训练循环。默认 16 个并发桌面。配置、W&B 工作目录、checkpoint 和最终报告在 `runs/ais/verl-ppo-*` 下。[采样、判分、参数与验证](site/2026-11-29-SCALE-CUA的GRPO与八卡PPO.md)
 
 Notebook 上也能用一张空闲 GPU 验证 verl 的更新与保存。下面的程序从真实 SFT 读取 tokenizer，构造小型随机模型，并用一张历史截图和预设的 0/1 回报模拟桌面。它会打印临时输出目录。
 
 ```bash
-PYTHONPATH="$(realpath ../../ENV/cua-verl-080-overlay):$PWD/scripts" \
+PYTHONPATH="$PWD/third_party/verl:$(realpath ../../ENV/cua-verl-080-overlay):$PWD/scripts" \
   OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 VLLM_WORKER_MULTIPROC_METHOD=spawn \
   ../../ENV/cua-rl-ais-cu129/bin/ais-python scripts/runtime_env.py scripts/smoke_verl_ppo.py
 ```

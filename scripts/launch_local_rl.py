@@ -28,9 +28,9 @@ parser.add_argument('--save-final', action='store_true', help='Export the final 
 args = parser.parse_args()
 if args.ais_pilot:
     if os.getenv('CUA_RL_BACKEND') == 'verl':
-        from ais_verl_ppo import OVERLAY
+        from ais_verl_ppo import OVERLAY, VERL_SOURCE
         driver = ROOT / 'scripts/ais_verl_ppo.py'
-        paths = [str(OVERLAY), str(driver.parent), os.getenv('PYTHONPATH', '')]
+        paths = [str(VERL_SOURCE), str(OVERLAY), str(driver.parent), os.getenv('PYTHONPATH', '')]
         os.environ['PYTHONPATH'] = os.pathsep.join(filter(None, paths))
         os.execv(sys.executable, [sys.executable, '-u', str(driver)])
     from ais_pilot import prepare

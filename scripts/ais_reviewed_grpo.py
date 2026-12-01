@@ -138,9 +138,11 @@ def main():
                           'dataset_sha256': hashlib.sha256(source).hexdigest()}, indent=2))
         return
     if backend == 'verl':
-        from ais_verl_ppo import OVERLAY, recipe
+        from ais_verl_ppo import OVERLAY, VERL_SOURCE, recipe
         recipe(len(rates), args.smoke, timing_trial=args.timing_trial, turn_ppo=turn_ppo)
-        if not (OVERLAY / 'verl-0.8.0.dist-info/METADATA').is_file():
+        if not (VERL_SOURCE / 'verl/__init__.py').is_file():
+            parser.error('Initialize the verl source with git submodule update --init third_party/verl')
+        if not (OVERLAY / 'tensordict/__init__.py').is_file():
             parser.error(f'Missing {OVERLAY}. Install configs/verl-ppo-080-requirements.txt as described in AIS_USAGE.md.')
     inputs = freeze_inputs(ROOT / 'runs/ais-grpo-inputs', source, pilot['task_name'], rates)
     os.environ.update(CUA_RL_ALGORITHM=args.algorithm, CUA_RL_BACKEND=backend, CUA_PPO_SMOKE=str(int(args.smoke)),

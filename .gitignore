@@ -1,4 +1,5 @@
-third_party/
+/third_party/*
+!/third_party/verl
 SCALE-CUA/
 data/
 runs/

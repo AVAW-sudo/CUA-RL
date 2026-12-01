@@ -1,5 +1,4 @@
 """Launch native verl PPO in the AIS job that owns the OSWorld controller."""
-import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -8,6 +7,7 @@ import tempfile
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+VERL_SOURCE = ROOT / 'third_party/verl'
 OVERLAY = ROOT.parents[1] / 'ENV/cua-verl-080-overlay'
 
 
@@ -108,6 +108,10 @@ def final_actor(step, world_size):
 def main():
     import ray
     import torch
+    import verl
+    if Path(verl.__file__).resolve() != (VERL_SOURCE / 'verl/__init__.py').resolve():
+        raise RuntimeError(f'Expected the verl submodule at {VERL_SOURCE}, loaded {verl.__file__}')
+
     from ais_bench import hf_export
     from ais_rl_job import local_controller
     from ais_vm_check import save
@@ -115,8 +119,6 @@ def main():
     from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
     from verl_osworld_trainer import OSWorldTaskRunner, OSWorldTurnTaskRunner
 
-    if importlib.metadata.version('verl') != '0.8.0':
-        raise RuntimeError('The OSWorld Agent Loop requires verl 0.8.0')
     ids = json.loads(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).read_text())
     smoke = os.getenv('CUA_PPO_SMOKE') == '1'
     timing_trial = os.getenv('CUA_PPO_TIMING_TRIAL') == '1'
