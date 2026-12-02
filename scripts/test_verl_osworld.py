@@ -41,6 +41,8 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(agent['images_to_keep'], 5)
             self.assertEqual(agent['min_removal_threshold'], 5)
             self.assertEqual(agent['concurrency'], 3)
+            self.assertTrue(agent['global_dispatch'])
+            self.assertEqual(agent['global_slots'], 24)
         with TemporaryDirectory() as tmp:
             grpo_cfg = compose_config([str(i) for i in range(16)], Path(tmp), model, 'http://localhost', 8, 1, 16, False,
                                       algorithm='grpo')
@@ -49,6 +51,59 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(grpo_cfg.actor_rollout_ref.actor.clip_ratio_high, 0.28)
             self.assertEqual(grpo_cfg.actor_rollout_ref.actor.ppo_epochs, 1)
             self.assertTrue(grpo_cfg.actor_rollout_ref.actor.freeze_vision_tower)
+            self.assertTrue(grpo_cfg.actor_rollout_ref.actor.use_dynamic_bsz)
+            self.assertAlmostEqual(grpo_cfg.actor_rollout_ref.rollout.gpu_memory_utilization, 0.72)
+            self.assertEqual(grpo_cfg.trainer.resume_mode, 'auto')
+
+    async def test_dynamic_global_pool_work_steals_and_restores_order(self):
+        import asyncio
+        import numpy as np
+        import torch
+        from verl import DataProto
+        from verl_osworld_trainer import OSWorldAgentLoopManager
+
+        manager = object.__new__(OSWorldAgentLoopManager)
+        manager.rollout_config = SimpleNamespace(trace=SimpleNamespace(backend=None), n=4)
+        manager.global_slots = 4
+        dispatched_order = []
+        active = 0
+        peak_active = 0
+
+        async def generate(chunk):
+            nonlocal active, peak_active
+            self.assertEqual(len(chunk), 1)
+            row_id = int(chunk.batch['prompts'].item())
+            dispatched_order.append(row_id)
+            active += 1
+            peak_active = max(peak_active, active)
+            try:
+                # Row 0 is a straggler; other rows finish quickly and must steal slots without stalling.
+                await asyncio.sleep(0.05 if row_id == 0 else 0.005)
+            finally:
+                active -= 1
+            metrics = [dict(generate_sequences=1.0, tool_calls=2.0, compute_score=0.0, num_preempted=0)]
+            return DataProto.from_dict(
+                tensors={'prompts': chunk.batch['prompts'], 'rewards': 3 * chunk.batch['prompts']},
+                non_tensors={'uid': chunk.non_tensor_batch['uid']},
+                meta_info={'metrics': metrics},
+            )
+
+        manager.agent_loop_workers = [SimpleNamespace(generate_sequences=SimpleNamespace(remote=generate))
+                                      for _ in range(4)]
+        size = 12  # 3 prompts x 4 rollouts
+        ids = torch.arange(size).unsqueeze(1)
+        uids = np.array([f'task-{i // 4}' for i in range(size)], dtype=object)
+        prompts = DataProto.from_dict(tensors={'prompts': ids}, non_tensors={'uid': uids},
+                                      meta_info={'validate': False})
+        output = await manager.generate_sequences(prompts)
+        self.assertLessEqual(peak_active, 4)
+        # First 3 dispatched items must span all 3 distinct prompts (striped across n=4: 0, 4, 8, 1, ...).
+        self.assertEqual(dispatched_order[:4], [0, 4, 8, 1])
+        # Exact original order restored.
+        torch.testing.assert_close(output.batch['rewards'], 3 * ids)
+        np.testing.assert_array_equal(output.non_tensor_batch['uid'], uids)
+        self.assertIn('agent_loop/dispatch_wall_seconds', output.meta_info['timing'])
+        self.assertEqual(output.meta_info['timing']['agent_loop/global_slots'], 4.0)
 
     async def test_dispatch_and_restore_training_rows(self):
         import numpy as np
@@ -204,17 +259,26 @@ class VerlDesktopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extras[0]['num_turns'], 2)
         self.assertEqual(extras[0]['reward_score'], 1.0)
         self.assertEqual(len(extras[0]['image_bytes']), 3)  # 2 kept + 1 new screenshot in seg 1
+        # Sticky vLLM session: every turn across both segments must use the exact same request_id.
+        req_ids = {call.kwargs['request_id'] for call in self.server.generate.await_args_list}
+        self.assertEqual(len(req_ids), 1)
+        self.assertIn('osworld_mm_seconds', output.extra_fields['reward_extra_info'])
+        self.assertIn('osworld_slot_wait_seconds', output.extra_fields['reward_extra_info'])
+        self.assertGreater(output.extra_fields['reward_extra_info']['osworld_decode_tokens'], 0)
 
-        # Verify OSWorldAgentLoopWorker strips pixel_values and ships compact _cua_image_bytes.
+        # Verify OSWorldAgentLoopWorker uses fast_image_grid_thw (without calling super) and strips pixel_values.
         worker = object.__new__(OSWorldAgentLoopWorker)
         worker.processor = self.processor
         worker.tokenizer = self.processor.tokenizer
         worker.mm_processor_kwargs = {}
         full = torch.tensor([output.prompt_ids + output.response_ids])
-        mm = worker._compute_multi_modal_inputs(output, full)
+        with patch('verl_osworld_trainer.AgentLoopWorker._compute_multi_modal_inputs',
+                   side_effect=AssertionError('should use analytic fast_image_grid_thw')):
+            mm = worker._compute_multi_modal_inputs(output, full)
         self.assertNotIn('pixel_values', mm)
         self.assertIn('_cua_image_bytes', mm)
         self.assertIn('image_grid_thw', mm)
+        self.assertIn('images_seqlens', mm)
         self.assertEqual(len(mm['_cua_image_bytes']), 4)
 
         # Verify lazy materialization on a TensorDict containing both real and empty padding rows.

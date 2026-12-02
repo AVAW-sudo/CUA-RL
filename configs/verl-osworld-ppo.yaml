@@ -14,6 +14,8 @@ actor_rollout_ref:
   actor:
     strategy: fsdp2
     freeze_vision_tower: true
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: 26624
     use_kl_loss: true
     kl_loss_type: low_var_kl
     kl_loss_coef: 0.0001
@@ -34,21 +36,30 @@ actor_rollout_ref:
   ref:
     strategy: fsdp2
     log_prob_micro_batch_size_per_gpu: 1
+    log_prob_max_token_len_per_gpu: 32768
     fsdp_config:
       param_offload: true
       use_torch_compile: false
   rollout:
     name: vllm
     tensor_model_parallel_size: 1
-    enforce_eager: true
+    enforce_eager: false
     max_model_len: 28672
-    max_num_batched_tokens: 4096
-    max_num_seqs: 4
-    gpu_memory_utilization: 0.48
+    max_num_batched_tokens: 8192
+    max_num_seqs: 8
+    limit_images: 12
+    gpu_memory_utilization: 0.55
     n: 8
     temperature: 0.8
     calculate_log_probs: true
     log_prob_micro_batch_size_per_gpu: 1
+    log_prob_max_token_len_per_gpu: 32768
+    engine_kwargs:
+      vllm:
+        mm_processor_cache_gb: 2
+        compilation_config:
+          cudagraph_mode: FULL_AND_PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 8]
     agent:
       default_agent_loop: osworld
       num_workers: 8
@@ -56,6 +67,8 @@ actor_rollout_ref:
 critic:
   enable: true
   strategy: fsdp2
+  use_dynamic_bsz: true
+  ppo_max_token_len_per_gpu: 26624
   model:
     external_lib: verl_cua_value
     enable_gradient_checkpointing: true
@@ -83,6 +96,6 @@ trainer:
   save_freq: 5
   max_actor_ckpt_to_keep: 2
   max_critic_ckpt_to_keep: 2
-  resume_mode: disable
+  resume_mode: auto
 reward:
   num_workers: 1

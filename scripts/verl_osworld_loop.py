@@ -140,17 +140,23 @@ class OSWorldAgentLoop(AgentLoopBase):
     slots = None
 
     def __init__(self, *args, controller, task_name, task_kwargs, concurrency,
-                 max_tokens_per_turn=4096, images_to_keep=5, min_removal_threshold=5, **kwargs):
+                 max_tokens_per_turn=4096, images_to_keep=5, min_removal_threshold=5,
+                 global_dispatch=False, global_slots=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.max_tokens_per_turn = max_tokens_per_turn
         self.images_to_keep = images_to_keep
         self.min_removal_threshold = min_removal_threshold
+        self.global_dispatch = bool(global_dispatch)
+        self.global_slots = int(global_slots) if global_slots else None
         self.controller = controller
         self.task_name = task_name
         self.task_kwargs = (OmegaConf.to_container(task_kwargs, resolve=True)
                             if OmegaConf.is_config(task_kwargs) else dict(task_kwargs))
         if type(self).slots is None:
-            type(self).slots = asyncio.Semaphore(concurrency)
+            # When the manager enforces a global desktop slot pool, let each worker take any
+            # dynamically stolen episodes without per-worker 2-slot throttling.
+            limit = max(concurrency, self.global_slots or concurrency) if self.global_dispatch else concurrency
+            type(self).slots = asyncio.Semaphore(limit)
 
     async def _encode_compacted_prompt(self, history, images, image_bytes, tools, protect_prefix):
         """Encode compacted history into prompt_ids, trimming oldest text turns only if needed."""
@@ -176,7 +182,9 @@ class OSWorldAgentLoop(AgentLoopBase):
 
     async def run(self, sampling_params, **kwargs):
         task_index = kwargs['extra_info']['task_index']
+        wait_start = time.monotonic()
         async with self.slots:
+            slot_wait = time.monotonic() - wait_start
             for attempt in range(2):
                 try:
                     output = await self.episode(task_index, sampling_params)
@@ -186,6 +194,7 @@ class OSWorldAgentLoop(AgentLoopBase):
                     print(f'Restarting unscored desktop episode {task_index}: {exc}', flush=True)
                     continue
                 output.extra_fields['reward_extra_info']['osworld_infra_retries'] = attempt
+                output.extra_fields['reward_extra_info']['osworld_slot_wait_seconds'] = slot_wait
                 return output
 
     async def episode(self, task_index, sampling_params):
@@ -198,6 +207,7 @@ class OSWorldAgentLoop(AgentLoopBase):
         max_seg_images = (self.images_to_keep + self.min_removal_threshold
                           if self.images_to_keep > 0 and self.min_removal_threshold > 0 else 0)
         try:
+            mm_before = time.monotonic()
             init_messages, init_images, init_bytes = await asyncio.to_thread(
                 screen_messages_with_bytes, started['messages']
             )
@@ -208,6 +218,7 @@ class OSWorldAgentLoop(AgentLoopBase):
             history_bytes = list(init_bytes)
 
             seg_prompt = await self.apply_chat_template(init_messages, images=init_images or None, tools=tools or None)
+            mm_time = time.monotonic() - mm_before
             seg_images = list(init_images)
             seg_bytes = list(init_bytes)
             seg_resp, seg_mask, seg_logprobs = [], [], []
@@ -215,8 +226,11 @@ class OSWorldAgentLoop(AgentLoopBase):
             completed_segments = []
 
             reward = penalty
+            # Keep a single sticky session key across all visual segments of this episode so
+            # GlobalRequestLoadBalancer pins turns to the same vLLM replica (prefix + mm cache).
             request = uuid4().hex
             gen_time = env_time = 0.0
+            decode_tokens = 0
             turns = 0
             truncated_by_length = False
             obs = {}
@@ -239,6 +253,7 @@ class OSWorldAgentLoop(AgentLoopBase):
                 seg_mask.extend([1] * len(ids))
                 seg_logprobs.extend(probs)
                 seg_turns += 1
+                decode_tokens += len(ids)
 
                 text = self.tokenizer.decode(ids, skip_special_tokens=True)
                 history.append({'role': 'assistant', 'content': text})
@@ -269,6 +284,7 @@ class OSWorldAgentLoop(AgentLoopBase):
                 if not obs['messages']:
                     raise UnscoredEpisode(f'Missing OSWorld observation for {task_index}')
 
+                mm_before = time.monotonic()
                 updates, screenshots, shot_bytes = await asyncio.to_thread(
                     screen_messages_with_bytes, obs['messages']
                 )
@@ -281,6 +297,7 @@ class OSWorldAgentLoop(AgentLoopBase):
                 eos = self.tokenizer.eos_token_id
                 separator = ([] if ids[-1] == eos else [eos]) + self.tokenizer.encode('\n', add_special_tokens=False)
                 suffix = separator + suffix
+                mm_time += time.monotonic() - mm_before
 
                 exceeds_images = bool(max_seg_images and len(seg_images) + len(screenshots) > max_seg_images)
                 reply_headroom = min(512, self.max_tokens_per_turn, self.rollout_config.response_length // 4)
@@ -297,6 +314,7 @@ class OSWorldAgentLoop(AgentLoopBase):
                         'image_bytes': seg_bytes,
                         'num_turns': seg_turns,
                     })
+                    mm_before = time.monotonic()
                     try:
                         seg_prompt, history, seg_images, seg_bytes = await self._encode_compacted_prompt(
                             history, history_images, history_bytes, tools, protect_prefix
@@ -305,11 +323,11 @@ class OSWorldAgentLoop(AgentLoopBase):
                         truncated_by_length = True
                         seg_resp, seg_mask, seg_logprobs, seg_turns = [], [], [], 0
                         break
+                    mm_time += time.monotonic() - mm_before
                     history_images = list(seg_images)
                     history_bytes = list(seg_bytes)
                     seg_resp, seg_mask, seg_logprobs = [], [], []
                     seg_turns = 0
-                    request = uuid4().hex
                     continue
 
                 seg_images.extend(screenshots)
@@ -337,6 +355,8 @@ class OSWorldAgentLoop(AgentLoopBase):
             reward_extra_info = {
                 'osworld_reset_seconds': reset_time,
                 'osworld_interact_seconds': env_time,
+                'osworld_mm_seconds': mm_time,
+                'osworld_decode_tokens': decode_tokens,
                 'osworld_completed': int(done and obs.get('status') == 'completed'),
                 'osworld_full_credit': int(reward == 1),
                 'osworld_turns': turns,

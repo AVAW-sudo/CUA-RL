@@ -167,14 +167,22 @@ class ConfigAndCliTests(unittest.TestCase):
         self.assertRegex(verl_yaml, r'(?m)^\s*max_prompt_length:\s*14336\s*$')
         self.assertRegex(verl_yaml, r'(?m)^\s*max_response_length:\s*12288\s*$')
         self.assertRegex(verl_yaml, r'(?m)^\s*max_model_len:\s*28672\s*$')
-        self.assertRegex(verl_yaml, r'(?m)^\s*max_num_batched_tokens:\s*4096\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*max_num_batched_tokens:\s*8192\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*max_num_seqs:\s*8\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*limit_images:\s*12\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*enforce_eager:\s*false\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*mm_processor_cache_gb:\s*2\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*use_dynamic_bsz:\s*true\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*ppo_max_token_len_per_gpu:\s*26624\s*$')
         self.assertRegex(verl_yaml, r'(?m)^\s*freeze_vision_tower:\s*true\s*$')
+        self.assertRegex(verl_yaml, r'(?m)^\s*resume_mode:\s*auto\s*$')
 
     def test_cli_validation_guards(self):
         for argv, expected_err in (
             (['--algorithm', 'turn-ppo', '--backend', 'agentrl', '--plan'], 'Turn-PPO requires the verl backend'),
             (['--algorithm', 'grpo', '--backend', 'agentrl', '--smoke', '--plan'], '--smoke is available'),
             (['--algorithm', 'grpo', '--backend', 'agentrl', '--timing-trial', '--plan'], '--timing-trial requires'),
+            (['--algorithm', 'grpo', '--backend', 'agentrl', '--run-dir', '/tmp/x', '--plan'], '--run-dir requires'),
         ):
             with self.subTest(argv=argv):
                 proc = subprocess.run(
@@ -232,6 +240,31 @@ class ConfigAndCliTests(unittest.TestCase):
         self.assertEqual(ns['_count_image_blocks'](compacted), 5)
         self.assertEqual(compacted[0]['role'], 'system')
         self.assertEqual(compacted[1]['role'], 'user')
+
+    def test_qwen_smart_resize_and_sticky_session_contract(self):
+        import ast
+        import math
+
+        trainer_src = (ROOT / 'scripts/verl_osworld_trainer.py').read_text()
+        tree = ast.parse(trainer_src)
+        ns = {'math': math}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == 'qwen_smart_resize':
+                exec(compile(ast.Module([node], []), 'verl_osworld_trainer.py', 'exec'), ns)
+        smart_resize = ns['qwen_smart_resize']
+        # 1280x720 with Qwen3-VL factor=32 (patch=16, merge=2)
+        rh, rw = smart_resize(720, 1280, factor=32, min_pixels=65536, max_pixels=16777216)
+        self.assertEqual((rh, rw), (704, 1280))
+        self.assertEqual((rh // 16) * (rw // 16) // 4, 880)
+        # Clamping when exceeding max_pixels
+        rh2, rw2 = smart_resize(2160, 3840, factor=32, min_pixels=65536, max_pixels=1000000)
+        self.assertLessEqual(rh2 * rw2, 1000000)
+        self.assertEqual(rh2 % 32, 0)
+        self.assertEqual(rw2 % 32, 0)
+
+        # Sticky session: request_id must be allocated once per episode, never reset on segment compaction.
+        loop_src = (ROOT / 'scripts/verl_osworld_loop.py').read_text()
+        self.assertEqual(loop_src.count('request = uuid4().hex'), 1)
 
 
 @unittest.skipUnless(importlib.util.find_spec('torch') and importlib.util.find_spec('numpy'),
@@ -316,7 +349,8 @@ class EpisodeGrpoTests(unittest.TestCase):
             'cua_is_padding': np.array([False, False, False, False, False, True], dtype=bool),
         }
         data = SimpleNamespace(batch=batch, non_tensor_batch=non_tensor, meta_info={})
-        compute_episode_grpo_advantage(data, 'episode_grpo', norm_adv_by_std_in_grpo=True)
+        # 1) Raw token-mean mode (episode_weight=False)
+        compute_episode_grpo_advantage(data, 'episode_grpo', norm_adv_by_std_in_grpo=True, episode_weight=False)
 
         std = torch.tensor([1.0, 0.0]).std(unbiased=True).item()
         pos = 0.5 / (std + 1e-6)
@@ -327,6 +361,41 @@ class EpisodeGrpoTests(unittest.TestCase):
         torch.testing.assert_close(batch['advantages'][4], torch.zeros(3))
         torch.testing.assert_close(batch['advantages'][5], torch.zeros(3))
         self.assertAlmostEqual(data.meta_info['cua_grpo_zero_var_group_frac'], 0.5, places=6)
+        # 6 of 8 action tokens belong to non-zero-variance group g0 (epA=3, epB=3; epC=1, epD=1)
+        self.assertAlmostEqual(data.meta_info['cua_grpo_effective_token_frac'], 6 / 8, places=6)
+        self.assertAlmostEqual(data.meta_info['cua_grpo_pos_token_frac'], 3 / 8, places=6)
+        self.assertAlmostEqual(data.meta_info['cua_grpo_neg_token_frac'], 3 / 8, places=6)
+
+        # 2) Episode-equal weighting mode (episode_weight=True): 1-token winner vs 3-token loser -> exact equal mass!
+        batch_len = {
+            'response_mask': torch.tensor([[1, 0, 0], [1, 1, 1]]),
+            'token_level_rewards': torch.tensor([[1., 0., 0.], [0., 0., 0.]]),
+        }
+        nt_len = {
+            'uid': np.array(['g0', 'g0'], dtype=object),
+            'cua_episode_uid': np.array(['ep_short_win', 'ep_long_fail'], dtype=object),
+            'cua_episode_reward': np.array([1.0, 0.0], dtype=np.float32),
+            'cua_is_padding': np.array([False, False], dtype=bool),
+        }
+        data_len = SimpleNamespace(batch=batch_len, non_tensor_batch=nt_len, meta_info={})
+        compute_episode_grpo_advantage(data_len, 'episode_grpo', norm_adv_by_std_in_grpo=True, episode_weight=True)
+        # Sum of advantages across short win (1 tok) and long fail (3 tok) must cancel to 0!
+        self.assertAlmostEqual(batch_len['advantages'].sum().item(), 0.0, places=5)
+        self.assertAlmostEqual(data_len.meta_info['cua_grpo_pos_ep_tokens_mean'], 1.0, places=5)
+        self.assertAlmostEqual(data_len.meta_info['cua_grpo_neg_ep_tokens_mean'], 3.0, places=5)
+
+        # 3) Missing prompt group uid must raise ValueError instead of silently merging into group-0.
+        bad_nt = dict(nt_len)
+        bad_nt.pop('uid')
+        with self.assertRaisesRegex(ValueError, 'Missing prompt group uid'):
+            compute_episode_grpo_advantage(SimpleNamespace(batch=batch_len, non_tensor_batch=bad_nt, meta_info={}),
+                                           'episode_grpo')
+
+        # 4) Conflicting tree uid within one episode must raise ValueError.
+        bad_tree = dict(non_tensor, cua_tree_uid=np.array(['t0', 't1', 't0', 't2', 't2', '__pad'], dtype=object))
+        with self.assertRaisesRegex(ValueError, 'conflicting tree ids'):
+            compute_episode_grpo_advantage(SimpleNamespace(batch=batch, non_tensor_batch=bad_tree, meta_info={}),
+                                           'episode_grpo')
 
 
 @unittest.skipUnless(importlib.util.find_spec('yaml'), 'requires PyYAML')
@@ -339,25 +408,52 @@ class RecipeAndPlanTests(unittest.TestCase):
         self.assertAlmostEqual(turn['algorithm']['lam'], 0.95)
         self.assertTrue(turn['critic']['enable'])
         self.assertTrue(turn['actor_rollout_ref']['actor']['freeze_vision_tower'])
+        self.assertTrue(turn['actor_rollout_ref']['actor']['use_dynamic_bsz'])
         self.assertEqual(turn['data']['max_prompt_length'], 14336)
+        self.assertFalse(turn['actor_rollout_ref']['rollout']['enforce_eager'])
+        self.assertAlmostEqual(turn['actor_rollout_ref']['rollout']['gpu_memory_utilization'], 0.55)
+        self.assertEqual(turn['trainer']['resume_mode'], 'auto')
 
-        grpo = ais_verl_ppo.recipe(195, smoke=False, algorithm='grpo')
+        grpo = ais_verl_ppo.recipe(128, smoke=False, algorithm='grpo')
         self.assertFalse(grpo['critic']['enable'])
         self.assertEqual(grpo['algorithm']['adv_estimator'], 'episode_grpo')
         self.assertAlmostEqual(grpo['actor_rollout_ref']['actor']['clip_ratio_low'], 0.2)
         self.assertAlmostEqual(grpo['actor_rollout_ref']['actor']['clip_ratio_high'], 0.28)
         self.assertEqual(grpo['actor_rollout_ref']['actor']['ppo_epochs'], 1)
         self.assertTrue(grpo['actor_rollout_ref']['actor']['freeze_vision_tower'])
+        self.assertAlmostEqual(grpo['actor_rollout_ref']['rollout']['gpu_memory_utilization'], 0.72)
+        self.assertEqual(grpo['actor_rollout_ref']['rollout']['limit_images'], 12)
 
-        with patch.dict(os.environ, {'WORLD_SIZE': '8', 'CUA_RL_TOTAL_DESKTOPS': '24', 'CUA_RL_RANK0_DESKTOPS': '0'}):
-            p_turn = ais_verl_ppo.plan(195, False, algorithm='turn-ppo')
+        with patch.dict(os.environ, {
+            'CUA_VLLM_ENFORCE_EAGER': '1',
+            'CUA_DYNAMIC_BSZ': '0',
+            'CUA_VLLM_GPU_MEM_UTIL': '0.62',
+            'CUA_MAX_CKPT_TO_KEEP': '4',
+        }):
+            fallback = ais_verl_ppo.recipe(128, smoke=False, algorithm='grpo')
+            self.assertTrue(fallback['actor_rollout_ref']['rollout']['enforce_eager'])
+            self.assertFalse(fallback['actor_rollout_ref']['actor']['use_dynamic_bsz'])
+            self.assertAlmostEqual(fallback['actor_rollout_ref']['rollout']['gpu_memory_utilization'], 0.62)
+            self.assertEqual(fallback['trainer']['max_actor_ckpt_to_keep'], 4)
+
+        with patch.dict(os.environ, {
+            'WORLD_SIZE': '8',
+            'CUA_RL_TOTAL_DESKTOPS': '24',
+            'CUA_RL_RANK0_DESKTOPS': '0',
+            'CUA_VERL_RUN_DIR': '/tmp/verl-grpo-resume',
+        }):
+            p_turn = ais_verl_ppo.plan(128, False, algorithm='turn-ppo')
             self.assertEqual(p_turn['desktop_slots'], 24)
             self.assertEqual(p_turn['desktops_per_rank_layout'], [0, 4, 4, 4, 3, 3, 3, 3])
             self.assertTrue(p_turn['lazy_pixel_values'])
-            self.assertTrue(p_turn['actor_freeze_vision_tower'])
-            p_grpo = ais_verl_ppo.plan(195, False, algorithm='grpo')
+            self.assertTrue(p_turn['fast_analytic_image_grid_thw'])
+            self.assertTrue(p_turn['global_work_stealing_dispatch'])
+            self.assertEqual(p_turn['resume_mode'], 'auto')
+            self.assertEqual(p_turn['run_dir'], '/tmp/verl-grpo-resume')
+            p_grpo = ais_verl_ppo.plan(128, False, algorithm='grpo')
             self.assertIsNone(p_grpo['critic'])
             self.assertEqual(p_grpo['advantage'], 'episode_grpo')
+            self.assertTrue(p_grpo['grpo_episode_equal_weight'])
 
 
 if __name__ == '__main__':

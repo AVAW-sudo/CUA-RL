@@ -115,6 +115,9 @@ def main():
                 agents[0]['max_tokens_per_turn'] = 8
                 agent_path.write_text(yaml.safe_dump(agents))
             rollout.gpu_memory_utilization = 0.28
+            rollout.enforce_eager = True
+            cfg.actor_rollout_ref.actor.use_dynamic_bsz = False
+            cfg.critic.use_dynamic_bsz = False
             runtime = get_ppo_ray_runtime_env()
             runtime['env_vars'].update(PYTHONPATH=os.environ['PYTHONPATH'], WANDB_MODE='disabled')
             ray.init(address='local', include_dashboard=False, num_cpus=8, _temp_dir=str(run / 'ray'),

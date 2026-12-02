@@ -21,6 +21,13 @@ def _resolve_algorithm(algorithm, turn_ppo):
     return 'turn-ppo' if turn_ppo else 'ppo'
 
 
+def _env_flag(name, default):
+    raw = os.getenv(name)
+    if raw is None or raw == '':
+        return default
+    return raw.strip().lower() not in ('0', 'false', 'no', 'off')
+
+
 def recipe(task_count, smoke, *, timing_trial=False, turn_ppo=False, algorithm=None):
     algo = _resolve_algorithm(algorithm, turn_ppo)
     cfg = yaml.safe_load((ROOT / 'configs/verl-osworld-ppo.yaml').read_text())
@@ -40,6 +47,21 @@ def recipe(task_count, smoke, *, timing_trial=False, turn_ppo=False, algorithm=N
         cfg['actor_rollout_ref']['actor']['clip_ratio_high'] = 0.28
         cfg['actor_rollout_ref']['actor']['ppo_epochs'] = 1
         cfg['actor_rollout_ref']['actor']['freeze_vision_tower'] = True
+        # No critic in GRPO: give vLLM more A100 VRAM for larger KV / prefix cache capacity.
+        cfg['actor_rollout_ref']['rollout']['gpu_memory_utilization'] = 0.72
+
+    if _env_flag('CUA_VLLM_ENFORCE_EAGER', False):
+        cfg['actor_rollout_ref']['rollout']['enforce_eager'] = True
+    if os.getenv('CUA_VLLM_GPU_MEM_UTIL'):
+        cfg['actor_rollout_ref']['rollout']['gpu_memory_utilization'] = float(os.environ['CUA_VLLM_GPU_MEM_UTIL'])
+    if not _env_flag('CUA_DYNAMIC_BSZ', True):
+        cfg['actor_rollout_ref']['actor']['use_dynamic_bsz'] = False
+        cfg['critic']['use_dynamic_bsz'] = False
+    if os.getenv('CUA_MAX_CKPT_TO_KEEP'):
+        keep = max(1, int(os.environ['CUA_MAX_CKPT_TO_KEEP']))
+        cfg['trainer']['max_actor_ckpt_to_keep'] = keep
+        cfg['trainer']['max_critic_ckpt_to_keep'] = keep
+
     prompts = min(4 if smoke else cfg['data']['train_batch_size'], task_count)
     n = 4 if smoke else cfg['actor_rollout_ref']['rollout']['n']
     if smoke and prompts % 2:
@@ -60,6 +82,7 @@ def plan(task_count, smoke, *, timing_trial=False, turn_ppo=False, algorithm=Non
     algo = _resolve_algorithm(algorithm, turn_ppo)
     cfg = recipe(task_count, smoke, timing_trial=timing_trial, algorithm=algo)
     actor = cfg['actor_rollout_ref']['actor']
+    rollout = cfg['actor_rollout_ref']['rollout']
     critic = cfg['critic']
     ranks = int(os.getenv('WORLD_SIZE', '8'))
     slots = total_desktop_slots(ranks)
@@ -73,21 +96,32 @@ def plan(task_count, smoke, *, timing_trial=False, turn_ppo=False, algorithm=Non
         sampling='shuffle, seed 42',
         logger=cfg['trainer']['logger'],
         wandb_project=cfg['trainer']['project_name'],
+        resume_mode=cfg['trainer'].get('resume_mode', 'disable'),
+        run_dir=os.getenv('CUA_VERL_RUN_DIR') or None,
         desktop_slots=slots,
         desktops_per_rank_layout=per_rank,
+        global_work_stealing_dispatch=True,
         visual_context_segmentation={'images_to_keep': 5, 'min_removal_threshold': 5},
         lazy_pixel_values=True,
+        fast_analytic_image_grid_thw=True,
         actor_freeze_vision_tower=bool(actor.get('freeze_vision_tower', False)),
+        dynamic_bsz=bool(actor.get('use_dynamic_bsz', False)),
+        vllm_enforce_eager=bool(rollout.get('enforce_eager', False)),
+        vllm_gpu_memory_utilization=rollout.get('gpu_memory_utilization'),
+        vllm_limit_images=rollout.get('limit_images'),
         policy_loss=actor.get('policy_loss', {}).get('loss_mode', 'vanilla'),
-        rollout_manager=cfg['actor_rollout_ref']['rollout']['agent']['agent_loop_manager_class'],
+        rollout_manager=rollout['agent']['agent_loop_manager_class'],
         prompts_per_step=cfg['data']['train_batch_size'],
-        rollouts_per_prompt=cfg['actor_rollout_ref']['rollout']['n'],
+        rollouts_per_prompt=rollout['n'],
         update_opportunities=cfg['trainer']['total_training_steps'],
         actor_epochs=actor['ppo_epochs'],
         actor_lr=actor['optim']['lr'],
         actor_clip=[actor['clip_ratio_low'], actor['clip_ratio_high']],
         save_every=cfg['trainer']['save_freq'],
+        save_intermediate_hf=_env_flag('CUA_SAVE_INTERMEDIATE_HF', True),
     )
+    if algo == 'grpo':
+        result['grpo_episode_equal_weight'] = _env_flag('CUA_GRPO_EPISODE_WEIGHT', True)
     if algo in ('turn-ppo', 'grpo'):
         result['wandb_mode'] = os.getenv('WANDB_MODE', 'online')
     if critic.get('enable', True):
@@ -134,6 +168,8 @@ def compose_config(ids, directory, model, controller, nodes, gpus_per_node, slot
         'task_name': pilot['task_name'],
         'task_kwargs': task_cfg['task_kwargs'],
         'concurrency': max(1, (slots + workers - 1) // workers),
+        'global_dispatch': True,
+        'global_slots': int(slots),
         'images_to_keep': int(task_cfg.get('images_to_keep', 5)),
         'min_removal_threshold': int(task_cfg.get('min_removal_threshold', 5)),
     }
@@ -200,14 +236,20 @@ def main():
         raise ValueError(f'The {algo} job requires online W&B (set WANDB_MODE=online)')
     parent = Path(os.getenv('CUA_CHECKPOINT_DIR', ROOT / 'runs/ais'))
     parent.mkdir(parents=True, exist_ok=True)
-    prefix = f'verl-{algo}-smoke-' if smoke else f'verl-{algo}-'
-    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve()
+    run_dir_env = os.getenv('CUA_VERL_RUN_DIR')
+    if run_dir_env:
+        directory = Path(run_dir_env).expanduser().resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+    else:
+        prefix = f'verl-{algo}-smoke-' if smoke else f'verl-{algo}-'
+        directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve()
     directory.chmod(0o755)
     cfg = compose_config(ids, directory, model, endpoint, nodes, per_node, slots, smoke,
                          timing_trial=timing_trial, algorithm=algo)
     report = directory / 'training.json'
     result = dict(passed=False, backend='verl', algorithm=algo, stage='startup', requested_desktop_slots=slots,
                   training_batches=cfg.trainer.total_training_steps,
+                  resume_mode=str(cfg.trainer.resume_mode),
                   manifest=str(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).with_name('reviewed.jsonl')))
     save(report, result)
     if distributed:
@@ -215,7 +257,12 @@ def main():
     print(f'Native verl {algo} | {nodes} x {per_node} GPUs | {slots} desktops | {len(ids)} reviewed tasks | {directory}',
           flush=True)
     runtime = get_ppo_ray_runtime_env()
-    runtime['env_vars'].update(PYTHONPATH=os.environ['PYTHONPATH'], TOKENIZERS_PARALLELISM='false')
+    runtime['env_vars'].update(
+        PYTHONPATH=os.environ['PYTHONPATH'],
+        TOKENIZERS_PARALLELISM='false',
+        CUA_SAVE_INTERMEDIATE_HF=os.getenv('CUA_SAVE_INTERMEDIATE_HF', '1'),
+        CUA_GRPO_EPISODE_WEIGHT=os.getenv('CUA_GRPO_EPISODE_WEIGHT', '1'),
+    )
     try:
         ray.init(address=os.environ.get('CUA_RAY_ADDRESS', 'local'), runtime_env=runtime)
         configure_tracking(ROOT, directory / 'wandb', {})

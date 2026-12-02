@@ -92,6 +92,8 @@ def main():
     parser.add_argument('--backend', choices=('verl', 'agentrl'),
                         help='PPO and Turn-PPO default to verl; GRPO supports agentrl (default) and verl.')
     parser.add_argument('--reviewed', type=Path, help='Override the reviewed OSWorld training JSONL for this recipe')
+    parser.add_argument('--run-dir', type=Path,
+                        help='Reuse a fixed verl run directory and auto-resume from its latest checkpoint')
     parser.add_argument('--plan', action='store_true', help='Validate the dataset and show the budget on CPU')
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument('--smoke', action='store_true', help='One real eight-GPU batch of 4 prompts x 4 rollouts')
@@ -108,6 +110,10 @@ def main():
         parser.error('--smoke is available for ppo, turn-ppo, or verl grpo')
     if args.timing_trial and backend != 'verl':
         parser.error('--timing-trial requires the verl backend')
+    if args.run_dir is not None and backend != 'verl':
+        parser.error('--run-dir requires the verl backend')
+    if args.run_dir is not None:
+        os.environ['CUA_VERL_RUN_DIR'] = str(args.run_dir.expanduser().resolve())
     ranks = int(os.getenv('WORLD_SIZE', '8' if args.plan else '1'))
     if ranks not in (1, 8):
         parser.error('AIS RL jobs require eight single-GPU ranks or one eight-GPU host')
