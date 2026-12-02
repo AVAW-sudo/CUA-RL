@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# CUA-RL 夜间主练筛选（2026-11-30）
+# CUA-RL 夜间主练筛选
+# 12 月 1 日班次使用 AIS 8 个实例，每实例 1 张 A100、2 个桌面，建议平台时限 30 小时。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt run-22h
+# run-22h 在八个 rank 到齐并核过校准题后开始计 22 小时，各卡做完当时已认领的一题再退出。
+# 优先 4 道已复核题，然后筛剩余候选。首轮完成后对有未满分轨迹的题追加独立四试。
+# 用 plan-22h 预览该班次，status <作业号> 查看进度。以下 run 和 plan 为原冻结清单。
 #
 # 1. 在 AIS 提交一个 8 × 单卡 A100 作业。8 个 rank 的 Entry 都填下面同一行
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_NIGHT.txt run
@@ -29,12 +34,15 @@ set -eu
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 mode=${1:-help}
 if (( $# )); then shift; fi
+shift_manifest="$project/runs/dataset-screening/night-20261201-reviewed/eight-rank-shift.json"
 case "$mode" in
+    run-22h) exec python3 -u "$project/scripts/ais_generated_screen.py" --overnight --night-shift "$shift_manifest" "$@" ;;
+    plan-22h) exec python3 -u "$project/scripts/ais_generated_screen.py" --overnight --night-shift "$shift_manifest" --plan "$@" ;;
     decisions) cat "$project/runs/dataset-screening/main-review-20261130/summary.txt" ;;
     plan)   exec python3 -u "$project/scripts/ais_generated_screen.py" --overnight --plan "$@" ;;
     run)    exec python3 -u "$project/scripts/ais_generated_screen.py" --overnight "$@" ;;
     status) exec python3 -u "$project/scripts/review_generated_screen.py" --status "$@" ;;
     review) exec python3 -u "$project/scripts/review_generated_screen.py" "$@" ;;
     help|-h|--help) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" ;;
-    *) echo 'Usage: bash AIS_NIGHT.txt {plan|run|decisions|status [JOB_ID]|review [JOB_ID]}' >&2; exit 2 ;;
+    *) echo 'Usage: bash AIS_NIGHT.txt {plan-22h|run-22h|plan|run|decisions|status [JOB_ID]|review [JOB_ID]}' >&2; exit 2 ;;
 esac

@@ -81,20 +81,27 @@ def review(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('job', nargs='?', help='Numeric generated-screen AIS job ID (default: newest)')
+    parser.add_argument('job', nargs='?', help='AIS job ID or notebook run name (default: newest AIS job)')
     parser.add_argument('--status', action='store_true', help='Show progress without checking trial contents')
     args = parser.parse_args()
     runs = ROOT / 'runs/ais-generated-screen'
     job = args.job
     if job is None and runs.is_dir():
         job = max((p.name for p in runs.iterdir() if p.is_dir() and p.name.isdecimal()), key=int, default=None)
-    if not job or not job.isdecimal() or not (runs / job).is_dir():
+    if not job or '/' in job or not (job.isdecimal() or job.startswith('notebook-')) or not (runs / job).is_dir():
         parser.error(f'No generated-screen job for {job!r}')
     directory = runs / job
     if args.status:
         desc = read_rank_status(directory / 'campaign.json', missing_ok=True, poll=True) or {}
         finished = sum(1 for _ in (directory / 'tasks').glob('*/outcome.json'))
         print(f"Job {job} | outcomes {finished}/{desc.get('tasks', '?')}")
+        if 'sampling_hours' in desc:
+            from datetime import datetime, timedelta, timezone
+            receipt = read_rank_status(directory / 'canary.json', missing_ok=True, poll=True) or {}
+            if 'dispatch_until' in receipt:
+                end = datetime.fromtimestamp(receipt['dispatch_until'], timezone(timedelta(hours=8)))
+                repeats = sum(1 for _ in (directory / 'resamples').glob('round-*/tasks/*/outcome.json'))
+                print(f'Fresh resample groups completed: {repeats} | dispatch until {end.isoformat(timespec="minutes")}')
         for rank in range(desc.get('ranks', 8)):
             state = read_rank_status(directory / f'rank-{rank}/status.json', missing_ok=True, poll=True) or {}
             print(rank, state.get('status', 'awaiting status'), state.get('completed', 0),

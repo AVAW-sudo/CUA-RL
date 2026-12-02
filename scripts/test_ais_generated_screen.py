@@ -62,5 +62,45 @@ class GeneratedScreenTest(unittest.TestCase):
     def test_one_canary_then_shared_queue(self):
         self.exercise(True)
 
+    def test_eight_rank_shift_appends_fresh_groups_until_deadline(self):
+        from threading import Event, Lock
+        from types import SimpleNamespace
+        import time
+        import generated_night_shift as shift
+
+        finished = Event()
+        lock = Lock()
+        now = time.monotonic()
+        clock = SimpleNamespace(time=lambda: 100000 if finished.is_set() or time.monotonic()-now > 15 else 1000,
+                                monotonic=time.monotonic, sleep=lambda sec: time.sleep(min(sec, 0.01)))
+        rows = [dict(task_index=str(n)) for n in range(10)]
+        desc = dict(sha256='batch', canary='0', revision='rev', sampling_hours=22, shift_manifest_sha256='shift')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = root / '222'
+            save_dir = root / '111'
+            save_dir.mkdir()
+            save(save_dir/'campaign.json', {'runtime':{'generated_batch_sha256':'batch'}})
+            repeats = []
+            def complete(folder, row, history, runtime, collect):
+                repeat = 'resamples' in folder.parts
+                self.assertEqual(history, [] if repeat else [save_dir])
+                raw = [1, 1, 1, 1] if row['task_index'] in ('0', '1') else [0, 1, 0, 0]
+                save(folder/'outcome.json', dict(initial_state={'status':'passed'}, raw_rewards=raw, reused_slots=0))
+                if repeat:
+                    with lock:
+                        repeats.append(row['task_index'])
+                        if len(repeats) == 8:
+                            finished.set()
+            def run(rank):
+                (job/f'rank-{rank}').mkdir(parents=True)
+                campaign.screen(job, root, desc, rows, rank, 2, {'rank':rank, 'completed':0})
+            with patch.multiple(campaign, RUNS=root, runtime_identity=dict, complete_task=complete, time=clock), patch.object(shift,'time',clock):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(run, range(8)))
+            self.assertCountEqual(repeats, [str(n) for n in range(2,10)])
+            summary = campaign.read(job/'summary.json')
+            self.assertEqual((summary['valid_trials'], summary['resample_valid_trials']), (40, 32))
+
     def test_unscored_canary_stops_all_ranks(self):
         self.exercise(False)

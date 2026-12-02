@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT = ROOT / 'configs/dataset-screen/reviewed-20261201.jsonl'
+MAINLINE_REVIEWED = DEFAULT.with_name('reviewed-128-20261202.jsonl')
 
 
 def reviewed_rates(source, training_ids, generated=None):
@@ -90,7 +91,7 @@ def main():
     parser.add_argument('--algorithm', choices=('ppo', 'grpo', 'turn-ppo'), default='grpo')
     parser.add_argument('--backend', choices=('verl', 'agentrl'),
                         help='PPO and Turn-PPO default to verl; GRPO supports agentrl (default) and verl.')
-    parser.add_argument('--reviewed', type=Path, default=DEFAULT, help='Published reviewed OSWorld training JSONL')
+    parser.add_argument('--reviewed', type=Path, help='Override the reviewed OSWorld training JSONL for this recipe')
     parser.add_argument('--plan', action='store_true', help='Validate the dataset and show the budget on CPU')
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument('--smoke', action='store_true', help='One real eight-GPU batch of 4 prompts x 4 rollouts')
@@ -99,6 +100,8 @@ def main():
     is_ppo = args.algorithm in ('ppo', 'turn-ppo')
     turn_ppo = args.algorithm == 'turn-ppo'
     backend = args.backend or ('verl' if is_ppo else 'agentrl')
+    if args.reviewed is None:
+        args.reviewed = MAINLINE_REVIEWED if backend == 'verl' and args.algorithm in ('grpo', 'turn-ppo') else DEFAULT
     if turn_ppo and backend != 'verl':
         parser.error('Turn-PPO requires the verl backend')
     if args.smoke and not (is_ppo or backend == 'verl'):

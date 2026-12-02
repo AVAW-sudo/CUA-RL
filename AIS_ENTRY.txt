@@ -33,6 +33,7 @@
 # 原版 SCALE-CUA GRPO（AgentRL，默认启用按 episode 归一化；加 --backend verl 可与 Turn-PPO 同后端对齐）。
 # 每步 16 个 prompt，各采 8 次，首轮 25 次更新机会。加 --plan 可在 CPU 核对题数和预算。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo
+# 本轮 verl GRPO 和 Turn-PPO 共用 128 题（67 主练、26 组件、35 广覆盖），首个单步作业加 --smoke。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo --backend verl
 # Turn-PPO 正式训练：8 个单卡 rank，Rank 0 仅跑 controller/driver，Rank 1–7 承载桌面（默认 16 路，可设 CUA_RL_TOTAL_DESKTOPS=24）。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt turn-ppo
