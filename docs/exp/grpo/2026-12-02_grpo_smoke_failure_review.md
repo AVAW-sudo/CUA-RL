@@ -46,6 +46,16 @@ full_key: actor_rollout_ref.rollout.limit_images
 
 随后使用项目的 `build_sft_template` 创建暖快照，在同一宿主机启动 3 台各 4 vCPU、4 GiB 的 TCG 桌面，让三个真实 Chrome 会话同时从正式截图入口恢复。在直接注入主读取超时时，三台分别用 3.405、3.363、3.263 秒得到新画面。第二轮让三个请求实际到达 guest，仅在测试客户端把主读取超时临时设为 50 毫秒，再让恢复与 guest 中的主取屏工作重叠。三台均在首次恢复时取得与相邻原生截图逐像素一致的 1920 × 1080 画面，入口总耗时分别为 5.613、6.350、4.696 秒（含测试的主读取等待）。生产主读取超时仍为 20 秒。这个对照验证了三桌面并发恢复，八卡参数更新仍待验证。
 
+### 复跑三桌面截图测试
+
+在具备 OSWorld 镜像、worker 依赖和 QEMU 的 AIS CPU 主机上，从仓库根目录运行以下命令。`--report` 指向一个新的 JSON 文件。脚本临时创建 3 台各 4 vCPU、4 GiB 的暖启动桌面，在不同的 Chrome 设置页并发触发真实 HTTP 读超时，逐像素比较恢复帧与前后相邻的原生帧。退出时回收虚拟机和临时磁盘。每台桌面的匹配结果、尝试次数及耗时保存在报告中。[测试脚本](../../../scripts/check_grpo_screenshot_recovery.py) · [实机测试结果](grpo-screenshot-recovery-three-guests.json)
+
+```bash
+../../ENV/conda_envs/test-gpu/bin/python scripts/check_grpo_screenshot_recovery.py \
+  --image data/osworld-vm/Ubuntu.qcow2 \
+  --report /tmp/grpo-screenshot-recovery.json
+```
+
 ## 验证与下一轮实验
 
 - AIS 训练环境的 **31 项回归测试通过**。使用锁定的 verl 和 vLLM 0.19.0，测试覆盖 PPO、Turn-PPO、GRPO 的配置合并，并在实际配置对象上验证 12 图上限、2 GiB 多模态缓存与 CUDA Graph 的捕获尺寸。使用本次冻结的 128 题，在隐藏 GPU 的进程中按 8 个单卡 rank、16 桌面的 GRPO smoke 配置运行启动预检，得到 `passed=true`、`training_batches=1`。[配置回归](../../../scripts/test_verl_osworld.py)

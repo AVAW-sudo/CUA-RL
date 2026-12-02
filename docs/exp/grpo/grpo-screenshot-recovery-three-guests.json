@@ -1,0 +1,41 @@
+{
+  "passed": true,
+  "primary_read_timeout_seconds": 0.05,
+  "guests": 3,
+  "vcpus_per_guest": 4,
+  "ram_mib_per_guest": 4096,
+  "accelerator": "tcg",
+  "captures": [
+    {
+      "page": "appearance",
+      "size": [
+        1920,
+        1080
+      ],
+      "matched_native": "before",
+      "attempt": 1,
+      "elapsed_seconds": 7.332
+    },
+    {
+      "page": "downloads",
+      "size": [
+        1920,
+        1080
+      ],
+      "matched_native": "before",
+      "attempt": 1,
+      "elapsed_seconds": 7.98
+    },
+    {
+      "page": "languages",
+      "size": [
+        1920,
+        1080
+      ],
+      "matched_native": "before",
+      "attempt": 1,
+      "elapsed_seconds": 7.435
+    }
+  ],
+  "finished_utc": "2026-12-02T16:12:04.361300+00:00"
+}
