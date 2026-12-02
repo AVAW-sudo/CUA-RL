@@ -1,6 +1,7 @@
 """OSWorld task worker using disposable AIS guests and the upstream task and verifier."""
 import asyncio
 import atexit
+import base64
 from contextlib import suppress
 from contextvars import ContextVar
 import io
@@ -29,7 +30,8 @@ from src.session import OSWorldSession
 from src.task import OSWorldTask
 from ais_vm_check import Qemu, VM, check_sft_restore, scratch_root
 from qemu_runtime import require_kvm
-from ais_verifier import install_scoring_observer, prepare_guest_verifier, read_guest_file, run_bash_once, scoring_requests
+from ais_verifier import (install_scoring_observer, prepare_guest_verifier, read_guest_file,
+                          run_bash_once, scoring_requests, scoring_screenshot)
 
 
 _desktop_session = ContextVar('ais_desktop_session', default=None)
@@ -141,9 +143,21 @@ class AisScreenshotController(PythonController):
         except (OSError, TypeError, ValueError):
             return False
 
+    def _read_x11_screenshot(self):
+        script = Path(__file__).with_name('ais_guest_screenshot.py').read_text()
+        response = requests.post(self.http_server + '/execute',
+                                 json={'command': ['timeout', '15', 'python', '-c', script]}, timeout=(2, 20))
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get('returncode') != 0 or not isinstance(result.get('output'), str):
+            raise ValueError('guest X11 capture did not return a frame')
+        data = base64.b64decode(result['output'].strip(), validate=True)
+        if not self._is_valid_image_response('image/png', data):
+            raise ValueError('invalid X11 screenshot')
+        return data
+
+    @scoring_screenshot()
     def get_screenshot(self):
-        # Some TCG desktops take longer than 10s to capture and encode a frame.
-        # Give each read more time within the previous ~45s budget.
         started = time.monotonic()
         for attempt in (1, 2):
             if self.owner:
@@ -158,6 +172,19 @@ class AisScreenshotController(PythonController):
             except (requests.RequestException, ValueError) as exc:
                 log.warning('Guest screenshot %s attempt=%d elapsed=%.2fs: %s', self.http_server, attempt,
                             time.monotonic() - started, exc)
+                if attempt == 1 and isinstance(exc, requests.ReadTimeout):
+                    if self.owner:
+                        self.owner.check()
+                    try:
+                        data = self._read_x11_screenshot()
+                    except (requests.RequestException, ValueError) as capture_error:
+                        log.warning('X11 screenshot recovery failed for %s: %s', self.http_server, capture_error)
+                    else:
+                        if self.owner:
+                            self.owner.check()
+                        log.info('Recovered guest screenshot %s via X11 after %.2fs',
+                                 self.http_server, time.monotonic() - started)
+                        return data
                 if attempt == 2:
                     try:
                         probe = requests.get(self.http_server + '/platform', timeout=2).status_code

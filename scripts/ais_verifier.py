@@ -14,6 +14,23 @@ _score = ContextVar('ais_verifier_requests', default=None)
 _download_errors = ContextVar('ais_verifier_download', default=None)
 
 
+@contextmanager
+def scoring_screenshot():
+    """Judge the complete read of one frame, including its read-only fallback."""
+    scope = _score.get()
+    if scope is None:
+        yield
+        return
+    token = _score.set((scope[0], []))
+    try:
+        yield
+    except Exception as exc:
+        scope[1].append(f'guest screenshot {type(exc).__name__}')
+        raise
+    finally:
+        _score.reset(token)
+
+
 def read_guest_file(get_file, path):
     """Let one upstream get_file call finish its own retries before judging it."""
     scope = _score.get()

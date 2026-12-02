@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from ais_verifier import install_scoring_observer, read_guest_file, scoring_requests
+from ais_verifier import install_scoring_observer, read_guest_file, scoring_requests, scoring_screenshot
 
 
 class GuestFileTests(unittest.TestCase):
@@ -47,6 +47,29 @@ class GuestFileTests(unittest.TestCase):
             install_scoring_observer()
             with self.assertRaisesRegex(RuntimeError, '/setup/execute'), scoring_requests(self.base):
                 read_guest_file(read, 'doc')
+
+    def test_recovered_screenshot_clears_only_its_own_timeout(self):
+        def recover():
+            with scoring_screenshot():
+                with self.assertRaises(requests.ReadTimeout):
+                    requests.get(self.base + '/screenshot')
+                return requests.post(self.base + '/execute').content
+
+        responses = [requests.ReadTimeout(), Mock(status_code=200, content=b'frame')]
+        send = Mock(side_effect=[*responses, requests.ReadTimeout(), *responses])
+        with patch.object(requests.Session, 'send', lambda *a, **kw: send(*a, **kw)):
+            install_scoring_observer()
+            with scoring_requests(self.base):
+                self.assertEqual(recover(), b'frame')
+            with self.assertRaisesRegex(RuntimeError, '/setup/execute'), scoring_requests(self.base):
+                with self.assertRaises(requests.ReadTimeout):
+                    requests.post(self.base + '/setup/execute')
+                self.assertEqual(recover(), b'frame')
+
+    def test_unrecovered_screenshot_invalidates_score_even_if_caught(self):
+        with self.assertRaisesRegex(RuntimeError, 'guest screenshot ValueError'), scoring_requests(self.base):
+            with self.assertRaises(ValueError), scoring_screenshot():
+                raise ValueError('corrupt image')
 
 
 if __name__ == '__main__':

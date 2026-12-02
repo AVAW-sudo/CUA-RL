@@ -1,5 +1,6 @@
 """Run with the OSWorld worker interpreter and its staged PYTHONPATH."""
 import asyncio
+import base64
 import io
 import subprocess
 import tempfile
@@ -105,9 +106,34 @@ class DesktopLifecycleTests(unittest.IsolatedAsyncioTestCase):
         client = worker.AisScreenshotController('Ubuntu', '127.0.0.1', 49100)
         with patch.object(worker.requests, 'get', side_effect=[
                 worker.requests.ReadTimeout(), Mock(content=png.getvalue(), headers={})]) as get, \
+                patch.object(worker.requests, 'post', return_value=Mock(json=lambda: {
+                    'returncode': 0, 'output': 'corrupt!'})), \
                 patch.object(worker.time, 'sleep'):
             self.assertEqual(client.get_screenshot(), png.getvalue())
         self.assertEqual([c.args[0] for c in get.call_args_list], [client.http_server + '/screenshot'] * 2)
+
+    def test_screenshot_timeout_recovers_same_guest_without_replaying_action(self):
+        png = io.BytesIO()
+        worker.Image.new('RGB', (8, 8), color='red').save(png, format='PNG')
+        client = worker.AisScreenshotController('Ubuntu', '127.0.0.1', 49100)
+        reply = {'returncode': 0, 'output': base64.b64encode(png.getvalue()).decode()}
+        with patch.object(worker.requests, 'get', side_effect=worker.requests.ReadTimeout()) as get, \
+                patch.object(worker.requests, 'post', return_value=Mock(json=lambda: reply)) as post:
+            self.assertEqual(client.get_screenshot(), png.getvalue())
+        get.assert_called_once()
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args, (client.http_server + '/execute',))
+        self.assertEqual(post.call_args.kwargs['json']['command'][-1],
+                         Path(worker.__file__).with_name('ais_guest_screenshot.py').read_text())
+
+    def test_unavailable_screenshot_stays_an_infrastructure_error(self):
+        client = worker.AisScreenshotController('Ubuntu', '127.0.0.1', 49100)
+        with patch.object(worker.requests, 'get', side_effect=[worker.requests.ReadTimeout(),
+                worker.requests.ReadTimeout(), Mock(status_code=200)]), \
+                patch.object(worker.requests, 'post', return_value=Mock(json=lambda: {
+                    'returncode': 1, 'output': ''})), patch.object(worker.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'screenshot reads exhausted'):
+                client.get_screenshot()
 
     def test_reset_requests_respect_remaining_budget(self):
         with patch.object(worker.requests.Session, 'send', autospec=True) as send:
