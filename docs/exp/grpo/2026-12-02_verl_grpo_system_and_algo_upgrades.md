@@ -1,5 +1,7 @@
 # 2026-12-02 · `verl` GRPO 系统与算法优化记录（128 题主线首轮）
 
+12 月 2 日下午的实测显示，24 路时每节点 3 桌面和 4 桌面均出现截图恢复失败。配置修复后，16 路作业 `23768626` 已进入真实采样，首批因同一道 Chrome 题两次截图超时退出。下文的 66.00 和 46.12 分钟/批均为推算值。故障证据、取屏修复与验证结果见[启动与采样故障复盘](2026-12-02_grpo_smoke_failure_review.md)。
+
 - **分支与基线**：`feat/ais-distributed-grpo`（基于 `4afb37c` 与锁定的 `third_party/verl@1d3c1ae`；不修改 `third_party/verl` 子模块）
 - **目标作业**：8×A100（8 单卡 rank）、128 题主线清单 [`reviewed-128-20261202.jsonl`](../../../configs/dataset-screen/reviewed-128-20261202.jsonl)（`d7844ef740fd`：主练 67 / 组件 26 / 广覆盖 35）、25 批 × 16 题 × 8 采样 = 3,200 条轨迹
 - **前置基线与问题依据**：
@@ -39,8 +41,9 @@
 ## 二、标准启动命令
 
 ```bash
-# 1) 集群先跑完含 verl/torch/yaml 的全部回归单测
-PYTHONPATH=scripts:$PYTHONPATH python -m unittest \
+# 1) 项目根目录使用 AIS 的训练解释器和锁定的 verl，确保配置测试实际执行
+PYTHONPATH="$PWD/third_party/verl:$PWD/../../ENV/cua-verl-080-overlay:$PWD/scripts" \
+  ../../ENV/cua-rl-ais-cu129/bin/ais-python -m unittest \
   test_cua_rl_fixes test_verl_turn_ppo test_verl_osworld test_ais_reviewed_grpo test_pilot_protocol -v
 
 # 2) 单步 smoke（4 题 × 4 次，验证 CUDAGraph wake/sleep、dynamic_bsz、fast_image_grid_thw、全局池与 HF 导出）

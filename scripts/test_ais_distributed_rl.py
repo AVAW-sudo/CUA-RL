@@ -152,8 +152,8 @@ class DistributedJobTests(unittest.TestCase):
     def test_eight_supervisors_share_one_driver_and_propagate_exit(self):
         # Exercise the lifecycle and shared files using small child processes in place of Ray and GRPO.
         popen = subprocess.Popen
-        for driver_code, args in [(0, []), (7, []), (0, ['--check-only'])]:
-            with self.subTest(driver_code=driver_code, args=args), tempfile.TemporaryDirectory() as directory:
+        for driver_code, config_code, args in [(0, 0, []), (7, 0, []), (0, 2, []), (0, 0, ['--check-only'])]:
+            with self.subTest(driver=driver_code, config=config_code, args=args), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 states = [{'rank': i, 'runtime': {'ip': '127.0.0.1'}} for i in range(8)]
                 info = dict(run=directory, address='127.0.0.1:12345', participants=states)
@@ -178,6 +178,12 @@ class DistributedJobTests(unittest.TestCase):
                             self.assertEqual(command[command.index('--controller-url') + 1], controller)
                         job.save(target, {'controller': controller})
                         substitute = ['sleep', '100']
+                    elif '--check-config' in command:
+                        name = 'config'
+                        self.assertEqual(kwargs['env']['CUDA_VISIBLE_DEVICES'], '')
+                        if config_code:
+                            job.save(root / 'verl-config-check.json', {'passed': False, 'error': 'bad rollout key'})
+                        substitute = [sys.executable, '-c', f'raise SystemExit({config_code})']
                     else:
                         self.assertIn('--ais-pilot', command)
                         name = 'driver'
@@ -191,7 +197,7 @@ class DistributedJobTests(unittest.TestCase):
                     return process
 
                 controller = 'http://127.0.0.1:18520/api'
-                with patch.dict(os.environ, CUA_CONTROLLER_URL=controller if driver_code else ''), \
+                with patch.dict(os.environ, CUA_RL_BACKEND='verl', CUA_CONTROLLER_URL=controller if driver_code else ''), \
                         patch.object(job, 'HEARTBEAT_INTERVAL', 0.25), \
                         patch.object(job.subprocess, 'Popen', side_effect=spawn), ThreadPoolExecutor(8) as pool:
                     futures = []
@@ -200,13 +206,20 @@ class DistributedJobTests(unittest.TestCase):
                         local.mkdir()
                         futures.append(pool.submit(job.supervise, info, rank, local, args))
                     errors = [f.exception(timeout=25) for f in futures]
-                self.assertEqual([bool(e) for e in errors], [bool(driver_code)] * 8)
+                failed = bool(driver_code or config_code)
+                self.assertEqual([bool(e) for e in errors], [failed] * 8)
                 names = [name for name, _ in launched]
-                self.assertEqual(names.count('driver'), int(not args))
-                self.assertEqual(names.count('desktop'), 8 if not args and not driver_code else 0)
+                self.assertEqual(names.count('config'), int(not args))
+                self.assertEqual(names.count('driver'), int(not args and not config_code))
+                self.assertEqual(names.count('desktop'), 8 if not args and not failed else 0)
+                if 'desktop' in names:
+                    self.assertLess(names.index('config'), names.index('desktop'))
                 self.assertEqual(names.count('verify'), 1)
                 self.assertTrue(all(c.poll() is not None for _, c in launched))
-                self.assertEqual(json.loads((root / 'result.json').read_text())['passed'], not driver_code)
+                result = json.loads((root / 'result.json').read_text())
+                self.assertEqual(result['passed'], not failed)
+                if config_code:
+                    self.assertIn('bad rollout key', result['error'])
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 import time
@@ -137,7 +138,7 @@ def prepare_guest_verifier(vm):
         # Werkzeug watches this file inside the writable session overlay.
         try:
             vm.guest(Path(__file__).with_name('ais_guest_verifier.py').read_text())
-        except (ConnectionError, OSError):
+        except (OSError, IncompleteRead):
             pass  # A reload can close /execute before its response is delivered.
         deadline = time.monotonic() + 100
         while True:

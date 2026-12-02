@@ -28,6 +28,9 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     def test_compose_config_turn_ppo_and_grpo(self):
         from ais_verl_ppo import compose_config
+        from omegaconf.errors import ConfigAttributeError
+        from verl.utils.config import omega_conf_to_dataclass
+        from vllm.config import CompilationConfig, MultiModalConfig
         import yaml
 
         model = ROOT.parents[1] / 'MODEL/THUDM-ScaleCUA-qwen3-vl-osworld-sft'
@@ -54,6 +57,17 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(grpo_cfg.actor_rollout_ref.actor.use_dynamic_bsz)
             self.assertAlmostEqual(grpo_cfg.actor_rollout_ref.rollout.gpu_memory_utilization, 0.72)
             self.assertEqual(grpo_cfg.trainer.resume_mode, 'auto')
+            rollout = omega_conf_to_dataclass(grpo_cfg.actor_rollout_ref.rollout)
+            options = rollout.engine_kwargs['vllm']
+            mm = MultiModalConfig(limit_per_prompt={'image': rollout.limit_images},
+                                  mm_processor_cache_gb=options['mm_processor_cache_gb'])
+            self.assertEqual(mm.get_limit_per_prompt('image'), 12)
+            self.assertEqual(mm.mm_processor_cache_gb, 2)
+            graphs = CompilationConfig(**options['compilation_config'])
+            self.assertEqual(graphs.cudagraph_capture_sizes, [1, 2, 4, 8])
+            self.assertEqual(graphs.cudagraph_mode.name, 'FULL_AND_PIECEWISE')
+            with self.assertRaises(ConfigAttributeError):
+                grpo_cfg.actor_rollout_ref.rollout.limit_imagess = 12
 
     async def test_dynamic_global_pool_work_steals_and_restores_order(self):
         import asyncio

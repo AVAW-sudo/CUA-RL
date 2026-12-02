@@ -1,10 +1,32 @@
-"""Exercise the scoring observer across retries of one guest file download."""
+"""Exercise guest verifier startup and scoring across read failures."""
+from http.client import IncompleteRead
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import requests
 
-from ais_verifier import install_scoring_observer, read_guest_file, scoring_requests, scoring_screenshot
+from ais_verifier import install_scoring_observer, prepare_guest_verifier, read_guest_file, scoring_requests, scoring_screenshot
+
+
+class GuestVerifierStartupTests(unittest.TestCase):
+    def test_reload_truncates_repair_response_but_both_controls_must_pass(self):
+        vm = Mock(address='127.0.0.1', port=9999)
+        vm.guest.side_effect = IncompleteRead(b'', 142)
+        broken = requests.Response()
+        broken.status_code = 500
+        broken._content = b"NameError: name '_append_event' is not defined"
+        positive = {'returncode': 0, 'output': 'cua-verifier'}
+        negative = {'returncode': 3, 'output': 'cua-negative'}
+        with patch('ais_verifier.run_bash_once',
+                   side_effect=[requests.HTTPError(response=broken), positive, negative]) as run:
+            prepare_guest_verifier(vm)
+        vm.guest.assert_called_once()
+        base = 'http://127.0.0.1:9999'
+        self.assertEqual(run.call_args_list, [
+            call(base, 'printf cua-verifier', timeout=5),
+            call(base, 'printf cua-verifier', timeout=5),
+            call(base, 'printf cua-negative >&2; exit 3', timeout=5),
+        ])
 
 
 class GuestFileTests(unittest.TestCase):

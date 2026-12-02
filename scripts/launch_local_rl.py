@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 cfg = json.loads((ROOT / 'configs/paths.json').read_text())
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--ais-pilot', action='store_true', help='Run the fixed 8-GPU pilot in the foreground using the AIS job environment')
+parser.add_argument('--check-config', action='store_true', help='Compose and validate the AIS verl configuration on CPU')
 parser.add_argument('--child', action='store_true')
 parser.add_argument('--config', default='configs/qwen3vl-osworld-local-1step.yaml')
 parser.add_argument('--report', default='reports/smoke-online-rl.json')
@@ -26,13 +27,18 @@ parser.add_argument('--gpus', default='0,1,2,5,6,7')
 parser.add_argument('--run-name', help='Stable run name enables checkpoint resume')
 parser.add_argument('--save-final', action='store_true', help='Export the final update even when it is not a save_interval multiple')
 args = parser.parse_args()
+if args.check_config and not (args.ais_pilot and os.getenv('CUA_RL_BACKEND') == 'verl'):
+    parser.error('--check-config requires --ais-pilot and the verl backend')
 if args.ais_pilot:
     if os.getenv('CUA_RL_BACKEND') == 'verl':
         from ais_verl_ppo import OVERLAY, VERL_SOURCE
         driver = ROOT / 'scripts/ais_verl_ppo.py'
         paths = [str(VERL_SOURCE), str(OVERLAY), str(driver.parent), os.getenv('PYTHONPATH', '')]
         os.environ['PYTHONPATH'] = os.pathsep.join(filter(None, paths))
-        os.execv(sys.executable, [sys.executable, '-u', str(driver)])
+        command = [sys.executable, '-u', str(driver)]
+        if args.check_config:
+            command.append('--check-config')
+        os.execv(sys.executable, command)
     from ais_pilot import prepare
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     ais_config = prepare(ROOT)

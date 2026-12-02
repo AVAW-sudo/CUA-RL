@@ -285,6 +285,13 @@ def supervise(info, rank, local_dir, args):
                 wait_for('Ray placement', (run / 'placement.json').is_file, 620)
 
             if args != ['--check-only']:
+                if rank == 0 and env.get('CUA_RL_BACKEND') == 'verl':
+                    check = start([sys.executable, '-u', str(ROOT / 'scripts/launch_local_rl.py'),
+                                   '--ais-pilot', '--check-config'], dict(env, CUDA_VISIBLE_DEVICES=''))
+                    wait_for('verl configuration', lambda: check.poll() is not None, 300)
+                    if check.returncode:
+                        receipt = read_rank_status(run / 'verl-config-check.json', poll=True) or {}
+                        raise RuntimeError(receipt.get('error') or f'Config check exited with code {check.returncode}')
                 if not endpoint:
                     controller = run / 'controller.json'
                     if rank and desktops == 0:

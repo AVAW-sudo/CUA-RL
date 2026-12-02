@@ -143,7 +143,7 @@ def compose_config(ids, directory, model, controller, nodes, gpus_per_node, slot
     import pyarrow as pa
     import pyarrow.parquet as pq
     from hydra import compose, initialize_config_module
-    from omegaconf import OmegaConf
+    from omegaconf import OmegaConf, open_dict
     from verl.utils.config import validate_config
 
     algo = _resolve_algorithm(algorithm, turn_ppo)
@@ -179,10 +179,14 @@ def compose_config(ids, directory, model, controller, nodes, gpus_per_node, slot
     settings['actor_rollout_ref']['model']['path'] = str(model)
     settings['critic']['model']['path'] = str(model)
     with initialize_config_module(version_base=None, config_module='verl.trainer.config'):
-        # verl 0.8 accepts the extension in AgentLoopConfig but omits it from the Hydra YAML.
-        defaults = compose(config_name='ppo_trainer',
-                           overrides=['++actor_rollout_ref.rollout.agent.agent_loop_manager_class=null'])
-        cfg = OmegaConf.merge(defaults, settings)
+        # Both fields exist on verl 0.8's dataclasses but are absent from its Hydra defaults.
+        cfg = compose(config_name='ppo_trainer', overrides=[
+            '++actor_rollout_ref.rollout.agent.agent_loop_manager_class=null',
+            '++actor_rollout_ref.rollout.limit_images=null',
+        ])
+        # The engine accepts its own options in this dict. Keep the surrounding schema strict.
+        with open_dict(cfg.actor_rollout_ref.rollout.engine_kwargs.vllm):
+            cfg.merge_with(settings)
     validate_config(cfg, use_reference_policy=True, use_critic=bool(cfg.critic.enable))
     OmegaConf.save(cfg, directory / 'config.yaml', resolve=True)
     return cfg
@@ -202,38 +206,59 @@ def final_actor(step, world_size, has_critic=True):
     return actor
 
 
-def main():
-    import ray
-    import torch
+def main(check_config=False):
     import verl
     if Path(verl.__file__).resolve() != (VERL_SOURCE / 'verl/__init__.py').resolve():
         raise RuntimeError(f'Expected the verl submodule at {VERL_SOURCE}, loaded {verl.__file__}')
 
     from ais_bench import hf_export
-    from ais_rl_job import local_controller
     from ais_vm_check import save
-    from rl_tracking import configure_tracking
-    from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
-    from verl_osworld_trainer import OSWorldGrpoTaskRunner, OSWorldTaskRunner, OSWorldTurnTaskRunner
 
     ids = json.loads(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).read_text())
     smoke = os.getenv('CUA_PPO_SMOKE') == '1'
     timing_trial = os.getenv('CUA_PPO_TIMING_TRIAL') == '1'
     distributed = os.getenv('CUA_DISTRIBUTED_RUN')
     nodes, per_node = (8, 1) if distributed else (1, 8)
-    if torch.cuda.device_count() != per_node:
-        raise RuntimeError(f'Expected {per_node} visible GPU(s) in this AIS process')
     model = Path(os.getenv('CUA_MODEL_DIR', ROOT.parents[1] / 'MODEL/THUDM-ScaleCUA-qwen3-vl-osworld-sft'))
-    hf_export(model)
-    endpoint = os.getenv('CUA_CONTROLLER_URL')
-    if not endpoint:
-        endpoint = local_controller(Path(os.environ['CUA_LOCAL_DESKTOP_DIR']))
     algo = _resolve_algorithm(os.getenv('CUA_RL_ALGORITHM', 'ppo'), False)
     slots = total_desktop_slots(nodes)
     if slots < 1:
         raise ValueError(f'Invalid total desktop slots: {slots}')
     if algo in ('turn-ppo', 'grpo') and not smoke and os.getenv('WANDB_MODE') != 'online':
         raise ValueError(f'The {algo} job requires online W&B (set WANDB_MODE=online)')
+
+    def compose_job(directory, endpoint):
+        return compose_config(ids, directory, model, endpoint, nodes, per_node, slots, smoke,
+                              timing_trial=timing_trial, algorithm=algo)
+
+    if check_config:
+        result = dict(passed=False, algorithm=algo, requested_desktop_slots=slots)
+        try:
+            hf_export(model)
+            with tempfile.TemporaryDirectory(prefix='cua-verl-config-') as tmp:
+                cfg = compose_job(Path(tmp), 'http://127.0.0.1')
+            result.update(passed=True, training_batches=cfg.trainer.total_training_steps)
+        except Exception as exc:
+            result['error'] = f'{type(exc).__name__}: {exc}'
+            raise
+        finally:
+            if distributed:
+                save(Path(distributed) / 'verl-config-check.json', result)
+        return
+
+    import ray
+    import torch
+    from ais_rl_job import local_controller
+    from rl_tracking import configure_tracking
+    from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
+    from verl_osworld_trainer import OSWorldGrpoTaskRunner, OSWorldTaskRunner, OSWorldTurnTaskRunner
+
+    if torch.cuda.device_count() != per_node:
+        raise RuntimeError(f'Expected {per_node} visible GPU(s) in this AIS process')
+    hf_export(model)
+    endpoint = os.getenv('CUA_CONTROLLER_URL')
+    if not endpoint:
+        endpoint = local_controller(Path(os.environ['CUA_LOCAL_DESKTOP_DIR']))
     parent = Path(os.getenv('CUA_CHECKPOINT_DIR', ROOT / 'runs/ais'))
     parent.mkdir(parents=True, exist_ok=True)
     run_dir_env = os.getenv('CUA_VERL_RUN_DIR')
@@ -244,26 +269,26 @@ def main():
         prefix = f'verl-{algo}-smoke-' if smoke else f'verl-{algo}-'
         directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve()
     directory.chmod(0o755)
-    cfg = compose_config(ids, directory, model, endpoint, nodes, per_node, slots, smoke,
-                         timing_trial=timing_trial, algorithm=algo)
     report = directory / 'training.json'
-    result = dict(passed=False, backend='verl', algorithm=algo, stage='startup', requested_desktop_slots=slots,
-                  training_batches=cfg.trainer.total_training_steps,
-                  resume_mode=str(cfg.trainer.resume_mode),
+    result = dict(passed=False, backend='verl', algorithm=algo, stage='configuration', requested_desktop_slots=slots,
                   manifest=str(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).with_name('reviewed.jsonl')))
     save(report, result)
     if distributed:
         save(Path(distributed) / 'trainer.json', {'report': str(report), 'config': str(directory / 'config.yaml')})
     print(f'Native verl {algo} | {nodes} x {per_node} GPUs | {slots} desktops | {len(ids)} reviewed tasks | {directory}',
           flush=True)
-    runtime = get_ppo_ray_runtime_env()
-    runtime['env_vars'].update(
-        PYTHONPATH=os.environ['PYTHONPATH'],
-        TOKENIZERS_PARALLELISM='false',
-        CUA_SAVE_INTERMEDIATE_HF=os.getenv('CUA_SAVE_INTERMEDIATE_HF', '1'),
-        CUA_GRPO_EPISODE_WEIGHT=os.getenv('CUA_GRPO_EPISODE_WEIGHT', '1'),
-    )
     try:
+        cfg = compose_job(directory, endpoint)
+        result.update(stage='startup', training_batches=cfg.trainer.total_training_steps,
+                      resume_mode=str(cfg.trainer.resume_mode))
+        save(report, result)
+        runtime = get_ppo_ray_runtime_env()
+        runtime['env_vars'].update(
+            PYTHONPATH=os.environ['PYTHONPATH'],
+            TOKENIZERS_PARALLELISM='false',
+            CUA_SAVE_INTERMEDIATE_HF=os.getenv('CUA_SAVE_INTERMEDIATE_HF', '1'),
+            CUA_GRPO_EPISODE_WEIGHT=os.getenv('CUA_GRPO_EPISODE_WEIGHT', '1'),
+        )
         ray.init(address=os.environ.get('CUA_RAY_ADDRESS', 'local'), runtime_env=runtime)
         configure_tracking(ROOT, directory / 'wandb', {})
         os.environ['WANDB_ENTITY'] = 'wangjing07'
@@ -288,4 +313,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check-config', action='store_true')
+    main(check_config=parser.parse_args().check_config)

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import io
+import json
 import subprocess
 import tempfile
 from pathlib import Path
@@ -111,6 +112,58 @@ class DesktopLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(worker.time, 'sleep'):
             self.assertEqual(client.get_screenshot(), png.getvalue())
         self.assertEqual([c.args[0] for c in get.call_args_list], [client.http_server + '/screenshot'] * 2)
+
+    def test_x11_error_reports_command_status_without_image_output(self):
+        client = worker.AisScreenshotController('Ubuntu', '127.0.0.1', 49100)
+        reply = {'returncode': 124, 'error': 'x' * 500 + 'display stalled', 'output': 'frame-data'}
+        with patch.object(worker.requests, 'post', return_value=Mock(json=lambda: reply)):
+            with self.assertRaisesRegex(ValueError, 'exited 124.*display stalled') as caught:
+                client._read_x11_screenshot()
+        self.assertNotIn('frame-data', str(caught.exception))
+        self.assertLess(len(str(caught.exception)), 500)
+
+    def test_console_recovery_uses_only_current_guest_and_composites_pointer(self):
+        client = worker.AisScreenshotController('Ubuntu', '127.0.0.1', 49100)
+        client.owner = worker.DesktopSession(self.session, 30)
+        vm = Mock(address='127.0.0.1', port=49100, work=Path(self.tmp.name) / 'vm')
+        vm.work.mkdir()
+        vm.process.poll.return_value = None
+        other = Mock(address='127.0.0.1', port=49999)
+        other.process.poll.return_value = None
+        client.owner.guests = {'other': other, 'current': vm}
+        def dump(command, args, *, timeout):
+            self.assertEqual(command, 'screendump')
+            frame = Path(args['filename'])
+            self.assertTrue(frame.is_relative_to(vm.work))
+            worker.Image.new('RGB', (8, 8), 'white').save(frame)
+        vm.qmp.side_effect = dump
+        pointer = dict(screen=[8, 8], position=[4, 3], size=[1, 1], bgra='/wAA/w==')
+        with patch.object(worker.requests, 'get', side_effect=worker.requests.ReadTimeout()) as get, \
+                patch.object(client, '_guest_capture_output', return_value=json.dumps(pointer)) as capture:
+            with worker.scoring_requests(client.http_server):
+                data = client.get_screenshot()
+        capture.assert_called_once_with('--cursor-only')
+        get.assert_called_once()
+        other.qmp.assert_not_called()
+        vm.qmp.assert_called_once()
+        self.assertEqual(list(vm.work.iterdir()), [])
+        with worker.Image.open(io.BytesIO(data)) as image:
+            self.assertEqual(image.getpixel((4, 3)), (255, 0, 0))
+            self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+
+    def test_console_geometry_mismatch_preserves_x11_fallback(self):
+        client = worker.AisScreenshotController('Ubuntu', '127.0.0.1', 49100)
+        client.owner = worker.DesktopSession(self.session, 30)
+        vm = Mock(address='127.0.0.1', port=49100, work=Path(self.tmp.name) / 'vm')
+        vm.work.mkdir()
+        vm.process.poll.return_value = None
+        client.owner.guests['current'] = vm
+        vm.qmp.side_effect = lambda _, args, **kw: worker.Image.new('RGB', (7, 8)).save(args['filename'])
+        with patch.object(client, '_guest_capture_output', return_value='{"screen":[8,8]}'), \
+                patch.object(client, '_read_x11_screenshot', return_value=b'fresh X11 frame') as x11:
+            self.assertEqual(client._recover_screenshot(), (b'fresh X11 frame', 'X11'))
+        x11.assert_called_once()
+        self.assertEqual(list(vm.work.iterdir()), [])
 
     def test_screenshot_timeout_recovers_same_guest_without_replaying_action(self):
         png = io.BytesIO()

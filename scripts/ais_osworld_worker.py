@@ -5,6 +5,7 @@ import base64
 from contextlib import suppress
 from contextvars import ContextVar
 import io
+import json
 import logging
 import math
 import os
@@ -143,18 +144,59 @@ class AisScreenshotController(PythonController):
         except (OSError, TypeError, ValueError):
             return False
 
-    def _read_x11_screenshot(self):
+    def _guest_capture_output(self, *args):
         script = Path(__file__).with_name('ais_guest_screenshot.py').read_text()
         response = requests.post(self.http_server + '/execute',
-                                 json={'command': ['timeout', '15', 'python', '-c', script]}, timeout=(2, 20))
+                                 json={'command': ['timeout', '15', 'python', '-c', script, *args]}, timeout=(2, 20))
         response.raise_for_status()
         result = response.json()
-        if not isinstance(result, dict) or result.get('returncode') != 0 or not isinstance(result.get('output'), str):
-            raise ValueError('guest X11 capture did not return a frame')
-        data = base64.b64decode(result['output'].strip(), validate=True)
+        if not isinstance(result, dict) or type(result.get('returncode')) is not int:
+            raise ValueError('guest X11 capture returned an invalid command response')
+        if result['returncode'] != 0:
+            stderr = result.get('error') or ''
+            raise ValueError(f"guest X11 capture exited {result['returncode']}, stderr tail={str(stderr)[-400:]!r}")
+        if not isinstance(result.get('output'), str):
+            raise ValueError('guest X11 capture response is missing image output')
+        return result['output'].strip()
+
+    def _read_x11_screenshot(self):
+        data = base64.b64decode(self._guest_capture_output(), validate=True)
         if not self._is_valid_image_response('image/png', data):
             raise ValueError('invalid X11 screenshot')
         return data
+
+    def _read_console_screenshot(self, vm):
+        cursor = json.loads(self._guest_capture_output('--cursor-only'))
+        with tempfile.TemporaryDirectory(dir=vm.work) as tmp:
+            frame = Path(tmp) / 'screen.ppm'
+            vm.qmp('screendump', {'filename': str(frame)}, timeout=5)
+            with Image.open(frame) as screen:
+                if screen.format != 'PPM' or screen.size != tuple(cursor['screen']):
+                    raise ValueError('QEMU console does not match the guest X11 screen')
+                pixels = base64.b64decode(cursor['bgra'], validate=True)
+                width, height = cursor['size']
+                if width < 1 or height < 1 or len(pixels) != width * height * 4:
+                    raise ValueError('Invalid X11 cursor image')
+                # OSWorld passes the low four XFixes bytes directly to PIL as RGBA.
+                pointer = Image.frombytes('RGBA', (width, height), pixels)
+                screen.paste(pointer, tuple(cursor['position']), pointer)
+                encoded = io.BytesIO()
+                screen.save(encoded, format='PNG', compress_level=1)
+                return encoded.getvalue()
+
+    def _recover_screenshot(self):
+        if self.owner:
+            for vm in list(self.owner.guests.values()):
+                if (vm.process is None or vm.process.poll() is not None
+                        or self.http_server != f'http://{vm.address}:{vm.port}'):
+                    continue
+                try:
+                    return self._read_console_screenshot(vm), 'QEMU'
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                    log.warning('QEMU screenshot recovery failed for %s: %s', self.http_server, exc)
+                self.owner.check()
+                break
+        return self._read_x11_screenshot(), 'X11'
 
     @scoring_screenshot()
     def get_screenshot(self):
@@ -176,14 +218,14 @@ class AisScreenshotController(PythonController):
                     if self.owner:
                         self.owner.check()
                     try:
-                        data = self._read_x11_screenshot()
+                        data, source = self._recover_screenshot()
                     except (requests.RequestException, ValueError) as capture_error:
                         log.warning('X11 screenshot recovery failed for %s: %s', self.http_server, capture_error)
                     else:
                         if self.owner:
                             self.owner.check()
-                        log.info('Recovered guest screenshot %s via X11 after %.2fs',
-                                 self.http_server, time.monotonic() - started)
+                        log.info('Recovered guest screenshot %s via %s after %.2fs',
+                                 self.http_server, source, time.monotonic() - started)
                         return data
                 if attempt == 2:
                     try:

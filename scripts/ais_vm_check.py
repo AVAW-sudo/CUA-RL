@@ -169,9 +169,9 @@ class VM:
         if self.process.poll() is not None:
             raise RuntimeError('QEMU exited: ' + (self.work / 'qemu.log').read_text(errors='replace')[-1500:])
 
-    def qmp(self, command, arguments=None):
+    def qmp(self, command, arguments=None, *, timeout=180):
         with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(180)
+            sock.settimeout(timeout)
             sock.connect(str(self.work / 'qmp'))
             with sock.makefile('rwb', buffering=0) as stream:
                 if 'QMP' not in json.loads(stream.readline()):
