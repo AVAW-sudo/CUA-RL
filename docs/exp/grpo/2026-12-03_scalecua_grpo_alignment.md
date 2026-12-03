@@ -54,4 +54,13 @@ bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/scripts/train_grpo_full
 
 **CPU 验证已通过。** smoke 和正式 entry 的 plan 读取同一份 128 题清单，SHA-256 为 `d7844ef740fd36ba0482f160f8b9a4565c5d8572e15b1c81f79408a4bfe7165c`。AIS 配置预检使用实际 SFT 路径、8×1 卡拓扑和 16 桌面，通过了 1 步 smoke 的 Hydra/verl 校验。两组 CPU 回归共 24 项，覆盖动作 logprob、跨段轨迹、正负 advantage 的裁剪、补齐行梯度和桌面分配。[verl/桌面回归](../../../scripts/test_verl_osworld.py) · [episode 与启动配置回归](../../../scripts/test_cua_rl_fixes.py)
 
-**GPU 首步仍待验收。** 核对 W&B step 1 的 `actor/ppo_kl`、`actor/pg_clipfrac`、梯度范数与 `cua/grpo_effective_token_frac`。若四组任务各自的 rollout 都同分，GRPO 的 advantage 全为零，需另测有组内差异的批次。作业回执应为 `stage=finished`、`passed=true`，并指向经过 8 rank 分片和 HF 导出校验的 checkpoint。这次修改绕过已知的 entropy 峰值。reference 前向、当前 actor 反传、checkpoint 导出的峰值和实际耗时仍需在真机测量。
+**GPU 首步已通过。** 作业 `23802297` 于北京时间 12 月 3 日 15:34 成功结束。8 个单卡 rank、16 个桌面完成 4 题 × 4 条 rollout 和 1 次 actor 更新。回执确认使用 `rollout_log_probs` 与 `token-mean`。已核对 step 1 的 8 份模型分片、8 份优化器分片、8 份额外状态分片及 HF 索引引用的全部 8 个权重文件。[作业回执](../../../runs/ais-distributed-rl/job-23802297-xhn5q6d7/training.json) · [HF checkpoint](../../../runs/ais/verl-grpo-smoke-b9qx6h71/checkpoints/global_step_1/actor/huggingface)
+
+| Step 1 指标 | 实测 |
+| --- | --- |
+| 轨迹与奖励 | 16 条中 6 条满分，episode 平均训练奖励 0.275；4 组中有 3 组存在组内差异，有效动作 token 占 71.85% |
+| 策略更新 | 梯度范数 0.4344，`actor/ppo_kl` 0.000703，`actor/pg_clipfrac` 0.195% |
+| 用时 | W&B 计时 17 分 21 秒，其中桌面 rollout 12 分 02 秒、reference 前向 47 秒、actor 更新 1 分 56 秒、保存 checkpoint 2 分 28 秒 |
+| 显存 | actor 报告的峰值 allocated 46.77 GiB、reserved 53.98 GiB |
+
+6/16 是本批采样时的满分数。它可以核对 reward 和训练信号，训练效果仍需用独立评测衡量。截至北京时间 15:39，共享运行目录尚无新版 25 步正式作业记录；16 题 × 8 条的单步显存和吞吐仍待实测。[W&B 运行](https://wandb.ai/wangjing07/cua-rl/runs/rbbclblj) · [指标摘要](../../../runs/ais/verl-grpo-smoke-b9qx6h71/wandb/wandb/run-20261203_071707-rbbclblj/files/wandb-summary.json)
