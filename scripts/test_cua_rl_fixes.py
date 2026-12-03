@@ -378,6 +378,10 @@ class EpisodeGrpoTests(unittest.TestCase):
             'cua_is_padding': np.array([False, False], dtype=bool),
         }
         data_len = SimpleNamespace(batch=batch_len, non_tensor_batch=nt_len, meta_info={})
+        with patch.dict(os.environ, {'CUA_GRPO_EPISODE_WEIGHT': ''}):
+            compute_episode_grpo_advantage(data_len, 'episode_grpo')
+            self.assertAlmostEqual(batch_len['advantages'][0, 0].item(), pos, places=5)
+            torch.testing.assert_close(batch_len['advantages'][1], torch.full((3,), -pos))
         compute_episode_grpo_advantage(data_len, 'episode_grpo', norm_adv_by_std_in_grpo=True, episode_weight=True)
         # Sum of advantages across short win (1 tok) and long fail (3 tok) must cancel to 0!
         self.assertAlmostEqual(batch_len['advantages'].sum().item(), 0.0, places=5)
@@ -441,6 +445,7 @@ class RecipeAndPlanTests(unittest.TestCase):
             'CUA_RL_TOTAL_DESKTOPS': '24',
             'CUA_RL_RANK0_DESKTOPS': '0',
             'CUA_VERL_RUN_DIR': '/tmp/verl-grpo-resume',
+            'CUA_GRPO_EPISODE_WEIGHT': '',
         }):
             p_turn = ais_verl_ppo.plan(128, False, algorithm='turn-ppo')
             self.assertEqual(p_turn['desktop_slots'], 24)
@@ -453,7 +458,9 @@ class RecipeAndPlanTests(unittest.TestCase):
             p_grpo = ais_verl_ppo.plan(128, False, algorithm='grpo')
             self.assertIsNone(p_grpo['critic'])
             self.assertEqual(p_grpo['advantage'], 'episode_grpo')
-            self.assertTrue(p_grpo['grpo_episode_equal_weight'])
+            self.assertFalse(p_grpo['grpo_episode_equal_weight'])
+            with patch.dict(os.environ, {'CUA_GRPO_EPISODE_WEIGHT': '1'}):
+                self.assertTrue(ais_verl_ppo.plan(128, False, algorithm='grpo')['grpo_episode_equal_weight'])
 
 
 if __name__ == '__main__':

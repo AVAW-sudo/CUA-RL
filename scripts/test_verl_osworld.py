@@ -40,6 +40,7 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(turn_cfg.algorithm.adv_estimator, 'turn_gae')
             self.assertAlmostEqual(turn_cfg.algorithm.lam, 0.95)
             self.assertTrue(turn_cfg.critic.enable)
+            self.assertFalse(turn_cfg.algorithm.rollout_correction.bypass_mode)
             agent = yaml.safe_load((Path(tmp) / 'agent.yaml').read_text())[0]
             self.assertEqual(agent['images_to_keep'], 5)
             self.assertEqual(agent['min_removal_threshold'], 5)
@@ -51,6 +52,14 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
                                       algorithm='grpo')
             self.assertFalse(grpo_cfg.critic.enable)
             self.assertEqual(grpo_cfg.algorithm.adv_estimator, 'episode_grpo')
+            self.assertTrue(grpo_cfg.algorithm.rollout_correction.bypass_mode)
+            self.assertTrue(grpo_cfg.actor_rollout_ref.rollout.calculate_log_probs)
+            self.assertEqual(grpo_cfg.actor_rollout_ref.rollout.logprobs_mode, 'processed_logprobs')
+            actor = omega_conf_to_dataclass(grpo_cfg.actor_rollout_ref.actor)
+            self.assertEqual((actor.policy_loss.loss_mode, actor.loss_agg_mode), ('vanilla', 'token-mean'))
+            self.assertTrue(actor.use_kl_loss)
+            self.assertAlmostEqual(actor.kl_loss_coef, 1e-4)
+            self.assertFalse(actor.calculate_entropy)
             self.assertAlmostEqual(grpo_cfg.actor_rollout_ref.actor.clip_ratio_high, 0.28)
             self.assertEqual(grpo_cfg.actor_rollout_ref.actor.ppo_epochs, 1)
             self.assertTrue(grpo_cfg.actor_rollout_ref.actor.freeze_vision_tower)
@@ -118,6 +127,67 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
         np.testing.assert_array_equal(output.non_tensor_batch['uid'], uids)
         self.assertIn('agent_loop/dispatch_wall_seconds', output.meta_info['timing'])
         self.assertEqual(output.meta_info['timing']['agent_loop/global_slots'], 4.0)
+
+    def test_scalecua_driver_denominator_and_worker_gradients(self):
+        import torch
+        from ais_verl_ppo import compose_config
+        from verl import DataProto
+        from verl.trainer.ppo import rollout_corr_helper
+        from verl.trainer.ppo.core_algos import get_policy_loss_fn
+        from verl.utils import tensordict_utils as tu
+        from verl.utils.config import omega_conf_to_dataclass
+        from verl.workers.utils.losses import ppo_loss
+        from verl_osworld_trainer import OSWorldGrpoTaskRunner, OSWorldTaskRunner
+
+        model = ROOT.parents[1] / 'MODEL/THUDM-ScaleCUA-qwen3-vl-osworld-sft'
+        with TemporaryDirectory() as tmp:
+            cfg = compose_config(list('abcd'), Path(tmp), model, 'http://localhost', 8, 1, 16, True, algorithm='grpo')
+        # Actor workers snapshot their config before the driver receives its first batch.
+        actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor)
+        mask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 0]], dtype=torch.bool)
+        rollout = torch.full(mask.shape, -4.0)
+        advantages = torch.tensor([[1., 1., 1., 0.], [-1., -1., -1., 0.]])
+        batch = DataProto.from_dict(tensors={'response_mask': mask, 'rollout_log_probs': rollout})
+        original_hook = rollout_corr_helper.apply_bypass_mode
+
+        def fit(_runner, config):
+            corr = config.algorithm.rollout_correction
+            policy = config.actor_rollout_ref.actor.policy_loss
+            rollout_corr_helper.apply_bypass_mode(batch, corr, policy)
+            self.assertIs(batch.batch['old_log_probs'], batch.batch['rollout_log_probs'])
+            self.assertEqual(policy.loss_mode, actor.policy_loss.loss_mode)
+            missing = DataProto.from_dict(tensors={'response_mask': mask})
+            with self.assertRaisesRegex(ValueError, 'requires rollout_log_probs'):
+                rollout_corr_helper.apply_bypass_mode(missing, corr, policy)
+
+        with patch.object(OSWorldTaskRunner, 'run', fit):
+            OSWorldGrpoTaskRunner().run(cfg)
+        self.assertIs(rollout_corr_helper.apply_bypass_mode, original_hook)
+
+        actor.global_batch_info.update(batch_num_tokens=int(mask.sum()), dp_size=1)
+        loss_fn = get_policy_loss_fn(actor.policy_loss.loss_mode)
+        ratios = torch.tensor([[0.7, 1.1, 1.5, 1.], [0.6, 1.2, 4., 1.]])
+        current = (rollout + ratios.log()).requires_grad_()
+        batch.batch.update({
+            'prompts': torch.zeros(2, 1, dtype=torch.long),
+            'responses': torch.zeros(2, 4, dtype=torch.long),
+            'attention_mask': torch.ones(2, 5, dtype=torch.long),
+            'advantages': advantages, 'ref_log_prob': current.detach(),
+        })
+        worker_input = batch.to_tensordict()
+        tu.assign_non_tensor(worker_input, dp_size=1, batch_num_tokens=int(mask.sum()), global_batch_size=len(batch))
+        # Each prompt is one token. The final logit in each sequence has no sampled successor.
+        logits_for_sampled_ids = torch.nn.functional.pad(current, (0, 1)).flatten()
+        loss, _ = ppo_loss(actor, {'log_probs': logits_for_sampled_ids}, worker_input)
+        # Positive A takes min(r, 1.28); negative A takes max(r, 0.8) capped at 3.
+        self.assertAlmostEqual(loss.item(), -(0.7 + 1.1 + 1.28 - 0.8 - 1.2 - 3.) / 6, places=6)
+        loss.backward()
+        torch.testing.assert_close(current.grad, torch.tensor([[-0.7, -1.1, 0., 0.], [0., 1.2, 0., 0.]]) / 6)
+        empty = torch.zeros_like(mask)
+        pad_loss, metrics = loss_fn(rollout, current, advantages, empty, config=actor)
+        self.assertEqual(pad_loss.item(), 0.)
+        self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
+        self.assertFalse(torch.autograd.grad(pad_loss, current)[0].any())
 
     async def test_failed_batch_stops_dispatch_and_cancels_inflight_rollouts(self):
         import asyncio
@@ -213,7 +283,8 @@ class VerlDesktopTests(unittest.IsolatedAsyncioTestCase):
     async def run_fixture(self, observations):
         tokenizer = self.processor.tokenizer
         ids = tokenizer.encode('Click on the row.', add_special_tokens=False) + [tokenizer.eos_token_id]
-        self.server.generate.return_value = SimpleNamespace(token_ids=ids, log_probs=[-1.] * len(ids), stop_reason='completed')
+        probs = [-float(1 + token_id % 13) for token_id in ids]
+        self.server.generate.return_value = SimpleNamespace(token_ids=ids, log_probs=probs, stop_reason='completed')
         first = self.message('r0-s0.webp', 'user')
         start = {'messages': [first], 'sid': 'example', 'tools': []}
         with patch('verl_osworld_loop.tasks.openai_chat_start', AsyncMock(return_value=start)) as begin, \
@@ -365,6 +436,9 @@ class VerlDesktopTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue((advantage[mask] < 0).all())
             action_mask = batch.batch['response_mask'].bool()
             old = batch.batch['rollout_log_probs']
+            expected = -(1 + batch.batch['responses'][action_mask] % 13).to(old.dtype)
+            torch.testing.assert_close(old[action_mask], expected)
+            self.assertFalse(old[~action_mask].any())
             current = old.detach().clone().requires_grad_()
             loss, _ = compute_policy_loss_vanilla(old, current, batch.batch['advantages'], action_mask, config=actor)
             loss.backward()

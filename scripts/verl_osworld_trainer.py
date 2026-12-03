@@ -797,14 +797,29 @@ class OSWorldTurnTaskRunner(OSWorldTaskRunner):
             ray_trainer.compute_advantage = original
 
 
+def use_scalecua_rollout_log_probs(batch, rollout_corr_config, policy_loss_config):
+    """Supply the sampled-token denominator to the existing clipped actor loss."""
+    if (policy_loss_config.loss_mode != 'vanilla' or rollout_corr_config.loss_type != 'ppo_clip'
+            or rollout_corr_config.rollout_is is not None or rollout_corr_config.rollout_rs is not None):
+        raise ValueError('ScaleCUA GRPO requires vanilla PPO-clip without additional rollout IS or RS')
+    if 'rollout_log_probs' not in batch.batch:
+        raise ValueError('ScaleCUA GRPO requires rollout_log_probs from vLLM')
+    rollout = batch.batch['rollout_log_probs']
+    mask = batch.batch['response_mask']
+    if rollout.shape != mask.shape or not rollout[mask.bool()].isfinite().all():
+        raise ValueError('Expected finite rollout_log_probs aligned with the sampled action tokens')
+    batch.batch['old_log_probs'] = rollout
+
+
 class OSWorldGrpoTaskRunner(OSWorldTaskRunner):
     def run(self, config):
-        from verl.trainer.ppo import ray_trainer
+        from unittest.mock import patch
+        from verl.trainer.ppo import ray_trainer, rollout_corr_helper
         from episode_grpo import compute_episode_grpo_advantage
 
-        original = ray_trainer.compute_advantage
-        try:
-            ray_trainer.compute_advantage = compute_episode_grpo_advantage
+        # Only this dedicated Ray driver uses the direct rollout denominator. Keep
+        # the worker's vanilla loss: verl's generic bypass diagnostics reject an
+        # all-padding microbatch, which visual-context segmentation can produce.
+        with (patch.object(ray_trainer, 'compute_advantage', compute_episode_grpo_advantage),
+              patch.object(rollout_corr_helper, 'apply_bypass_mode', use_scalecua_rollout_log_probs)):
             return super().run(config)
-        finally:
-            ray_trainer.compute_advantage = original

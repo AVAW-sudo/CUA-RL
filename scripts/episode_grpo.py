@@ -75,7 +75,8 @@ def compute_episode_grpo_advantage(
     exactly once in its prompt group's (uid) reward mean/std, regardless of how many
     visual-context segments the episode produced.
 
-    When ``episode_weight`` is True (default unless ``CUA_GRPO_EPISODE_WEIGHT=0``),
+    By default every sampled action token receives its episode's unscaled advantage.
+    When ``episode_weight`` is True (opt in with ``CUA_GRPO_EPISODE_WEIGHT=1``),
     each episode's token advantages are scaled by ``mean_ep_tokens / ep_tokens`` so
     that under verl's ``token-mean`` loss aggregation every real episode receives
     equal gradient weight regardless of trajectory length (preventing 50-turn failed
@@ -166,7 +167,7 @@ def compute_episode_grpo_advantage(
                 episode_adv[ep_uid] = (r - mean).item()
 
     if episode_weight is None:
-        episode_weight = os.getenv('CUA_GRPO_EPISODE_WEIGHT', '1') != '0'
+        episode_weight = os.getenv('CUA_GRPO_EPISODE_WEIGHT', '').strip().lower() not in ('', '0', 'false', 'no', 'off')
 
     active_ep_tokens = [tok for tok in episode_tokens.values() if tok > 0]
     total_action_tokens = sum(active_ep_tokens)

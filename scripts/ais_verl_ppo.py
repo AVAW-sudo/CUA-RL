@@ -43,8 +43,15 @@ def recipe(task_count, smoke, *, timing_trial=False, turn_ppo=False, algorithm=N
     elif algo == 'grpo':
         cfg['critic']['enable'] = False
         cfg['algorithm']['adv_estimator'] = 'episode_grpo'
+        cfg['algorithm']['rollout_correction'] = {
+            'bypass_mode': True, 'loss_type': 'ppo_clip', 'rollout_is': None, 'rollout_rs': None,
+        }
+        cfg['actor_rollout_ref']['actor']['policy_loss'] = {'loss_mode': 'vanilla'}
+        cfg['actor_rollout_ref']['actor']['loss_agg_mode'] = 'token-mean'
         cfg['actor_rollout_ref']['actor']['clip_ratio_low'] = 0.2
         cfg['actor_rollout_ref']['actor']['clip_ratio_high'] = 0.28
+        cfg['actor_rollout_ref']['actor']['clip_ratio_c'] = 3.0
+        cfg['actor_rollout_ref']['rollout']['logprobs_mode'] = 'processed_logprobs'
         cfg['actor_rollout_ref']['actor']['ppo_epochs'] = 1
         cfg['actor_rollout_ref']['actor']['freeze_vision_tower'] = True
         # No critic in GRPO: give vLLM more A100 VRAM for larger KV / prefix cache capacity.
@@ -121,7 +128,13 @@ def plan(task_count, smoke, *, timing_trial=False, turn_ppo=False, algorithm=Non
         save_intermediate_hf=_env_flag('CUA_SAVE_INTERMEDIATE_HF', True),
     )
     if algo == 'grpo':
-        result['grpo_episode_equal_weight'] = _env_flag('CUA_GRPO_EPISODE_WEIGHT', True)
+        result.update(
+            old_log_prob_source='rollout_log_probs',
+            rollout_correction=cfg['algorithm']['rollout_correction'],
+            rollout_logprobs_mode=rollout['logprobs_mode'],
+            loss_agg_mode=actor['loss_agg_mode'],
+            grpo_episode_equal_weight=_env_flag('CUA_GRPO_EPISODE_WEIGHT', False),
+        )
     if algo in ('turn-ppo', 'grpo'):
         result['wandb_mode'] = os.getenv('WANDB_MODE', 'online')
     if critic.get('enable', True):
@@ -290,13 +303,16 @@ def main(check_config=False):
         cfg = compose_job(directory, endpoint)
         result.update(stage='startup', training_batches=cfg.trainer.total_training_steps,
                       resume_mode=str(cfg.trainer.resume_mode))
+        if algo == 'grpo':
+            result.update(old_log_prob_source='rollout_log_probs', loss_agg_mode=cfg.actor_rollout_ref.actor.loss_agg_mode,
+                          grpo_episode_equal_weight=_env_flag('CUA_GRPO_EPISODE_WEIGHT', False))
         record_progress()
         runtime = get_ppo_ray_runtime_env()
         runtime['env_vars'].update(
             PYTHONPATH=os.environ['PYTHONPATH'],
             TOKENIZERS_PARALLELISM='false',
             CUA_SAVE_INTERMEDIATE_HF=os.getenv('CUA_SAVE_INTERMEDIATE_HF', '1'),
-            CUA_GRPO_EPISODE_WEIGHT=os.getenv('CUA_GRPO_EPISODE_WEIGHT', '1'),
+            CUA_GRPO_EPISODE_WEIGHT='1' if _env_flag('CUA_GRPO_EPISODE_WEIGHT', False) else '0',
         )
         ray.init(address=os.environ.get('CUA_RAY_ADDRESS', 'local'), runtime_env=runtime)
         configure_tracking(ROOT, directory / 'wandb', {})
