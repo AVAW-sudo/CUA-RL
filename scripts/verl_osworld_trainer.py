@@ -125,6 +125,20 @@ def encode_images_png(images):
     return blobs
 
 
+def _pack_screenshots(output, images):
+    """Store variable-length compressed images in verl's tensor-only rollout fields."""
+    blobs = output.extra_fields.get('cua_image_bytes')
+    if blobs is None:
+        blobs = encode_images_png(images)
+    if len(blobs) != len(images):
+        raise ValueError(f'Expected {len(images)} compressed screenshots, got {len(blobs)}')
+    payload = bytearray().join(blobs)
+    return {
+        '_cua_image_bytes': torch.frombuffer(payload, dtype=torch.uint8),
+        '_cua_image_lengths': torch.tensor([len(blob) for blob in blobs], dtype=torch.long),
+    }
+
+
 def _unwrap_nontensor(value):
     return value.data if hasattr(value, 'data') and not isinstance(value, (dict, list, tuple, bytes, torch.Tensor)) else value
 
@@ -134,14 +148,15 @@ def materialize_multi_modal_entry(entry, processor):
     raw = _unwrap_nontensor(entry)
     if not isinstance(raw, dict) or '_cua_image_bytes' not in raw:
         return raw
-    if 'pixel_values' in raw:
-        updated = dict(raw)
-        updated.pop('_cua_image_bytes', None)
+    updated = dict(raw)
+    blobs = updated.pop('_cua_image_bytes')
+    lengths = updated.pop('_cua_image_lengths', None)
+    if 'pixel_values' in updated:
         return updated
     from verl_osworld_loop import decode_image_bytes
 
-    blobs = raw['_cua_image_bytes']
-    updated = {k: v for k, v in raw.items() if k != '_cua_image_bytes'}
+    if isinstance(blobs, torch.Tensor):
+        blobs = [chunk.numpy() for chunk in blobs.cpu().split(lengths.tolist())]
     if blobs:
         images = decode_image_bytes(blobs)
         processed = processor.image_processor(images=images, return_tensors='pt')
@@ -253,29 +268,23 @@ class OSWorldAgentLoopWorker(AgentLoopWorker):
         if self.processor is not None and images and not videos and not audios:
             grid = fast_image_grid_thw(images, self.processor, input_ids=input_ids)
             if grid is not None:
-                blobs = (output.extra_fields or {}).get('cua_image_bytes')
-                if blobs is None:
-                    blobs = encode_images_png(images)
                 images_seqlens = torch.repeat_interleave(grid[:, 1] * grid[:, 2], grid[:, 0])
                 mm = {
                     'image_grid_thw': grid,
                     'images_seqlens': images_seqlens,
-                    '_cua_image_bytes': list(blobs),
+                    **_pack_screenshots(output, images),
                 }
                 # transformers>=5.3 passes mm_token_type_ids to get_rope_index when present;
                 # AgentLoopWorker._compute_position_ids pops this key and rebuilds it from input_ids.
                 rope_fn = getattr(self.processor, 'get_rope_index', None)
                 if rope_fn is not None and 'mm_token_type_ids' in inspect.signature(rope_fn).parameters:
-                    mm['mm_token_type_ids'] = True
+                    mm['mm_token_type_ids'] = torch.tensor(True)
                 return mm
 
         mm = super()._compute_multi_modal_inputs(output, input_ids)
-        if 'pixel_values' in mm:
-            blobs = (output.extra_fields or {}).get('cua_image_bytes')
-            if blobs is None:
-                blobs = encode_images_png(images)
+        if images and 'pixel_values' in mm:
             mm.pop('pixel_values', None)
-            mm['_cua_image_bytes'] = list(blobs)
+            mm.update(_pack_screenshots(output, images))
         return mm
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs):
@@ -288,6 +297,10 @@ class OSWorldAgentLoopWorker(AgentLoopWorker):
         primary.multi_modal_data = None
         primary.extra_fields.pop('cua_image_bytes', None)
 
+        # verl concatenates independently dispatched rows using the first row's keys.
+        # Every training row must carry this column, including single-segment episodes.
+        if not validate:
+            primary.extra_fields['cua_extra_segments'] = None
         if extra_segments:
             from verl_osworld_loop import decode_image_bytes
 
@@ -303,6 +316,7 @@ class OSWorldAgentLoopWorker(AgentLoopWorker):
                     multi_modal_data={'images': images} if images else {},
                     reward_score=seg['reward_score'],
                     num_turns=seg['num_turns'],
+                    metrics={},  # The primary row already carries timing for the whole episode.
                     extra_fields={
                         'reward_extra_info': dict(reward_extra_info),
                         'cua_image_bytes': seg['image_bytes'],
@@ -360,12 +374,25 @@ class OSWorldAgentLoopManager(AgentLoopManager):
                 worker_idx = min(range(n_workers), key=inflight.__getitem__)
                 inflight[worker_idx] += 1
                 try:
-                    results[idx] = await workers[worker_idx].generate_sequences.remote(prompts.select_idxs([idx]))
+                    request = workers[worker_idx].generate_sequences.remote(prompts.select_idxs([idx]))
+                    try:
+                        results[idx] = await request
+                    except asyncio.CancelledError:
+                        if isinstance(request, ray.ObjectRef):
+                            ray.cancel(request)
+                        raise
                 finally:
                     inflight[worker_idx] -= 1
                     queue.task_done()
 
-        await asyncio.gather(*[runner() for _ in range(min(concurrency, size))])
+        runners = [asyncio.create_task(runner()) for _ in range(min(concurrency, size))]
+        try:
+            await asyncio.gather(*runners)
+        except BaseException:
+            for task in runners:
+                task.cancel()
+            await asyncio.gather(*runners, return_exceptions=True)
+            raise
         wall_seconds = time.monotonic() - started
         output = DataProto.concat(results)
         metrics = [out.meta_info.pop('metrics') for out in results]

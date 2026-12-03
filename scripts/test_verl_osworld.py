@@ -119,6 +119,37 @@ class DesktopDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('agent_loop/dispatch_wall_seconds', output.meta_info['timing'])
         self.assertEqual(output.meta_info['timing']['agent_loop/global_slots'], 4.0)
 
+    async def test_failed_batch_stops_dispatch_and_cancels_inflight_rollouts(self):
+        import asyncio
+        import torch
+        from verl import DataProto
+        from verl_osworld_trainer import OSWorldAgentLoopManager
+
+        manager = object.__new__(OSWorldAgentLoopManager)
+        manager.rollout_config = SimpleNamespace(n=1)
+        started = []
+        other_started = asyncio.Event()
+        other_cancelled = asyncio.Event()
+
+        async def generate(chunk):
+            idx = int(chunk.batch['prompts'].item())
+            started.append(idx)
+            if idx == 0:
+                await other_started.wait()
+                raise RuntimeError('failed episode')
+            other_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                other_cancelled.set()
+
+        manager.agent_loop_workers = [SimpleNamespace(generate_sequences=SimpleNamespace(remote=generate))]
+        prompts = DataProto.from_dict(tensors={'prompts': torch.arange(8).view(-1, 1)})
+        with self.assertRaisesRegex(RuntimeError, 'failed episode'):
+            await manager._generate_dynamic_pool(prompts, 2)
+        self.assertEqual(started, [0, 1])
+        self.assertTrue(other_cancelled.is_set())
+
     async def test_dispatch_and_restore_training_rows(self):
         import numpy as np
         import torch
@@ -285,24 +316,83 @@ class VerlDesktopTests(unittest.IsolatedAsyncioTestCase):
         worker.processor = self.processor
         worker.tokenizer = self.processor.tokenizer
         worker.mm_processor_kwargs = {}
-        full = torch.tensor([output.prompt_ids + output.response_ids])
+        worker.rollout_config = SimpleNamespace(prompt_length=4096, response_length=12288)
+        worker.reward_loop_worker_handles = None
+        worker.distillation_enabled = False
+        train_output = output.model_copy(update={'extra_fields': dict(output.extra_fields)})
         with patch('verl_osworld_trainer.AgentLoopWorker._compute_multi_modal_inputs',
                    side_effect=AssertionError('should use analytic fast_image_grid_thw')):
-            mm = worker._compute_multi_modal_inputs(output, full)
+            internal = await worker._agent_loop_postprocess(train_output, validate=False, raw_prompt=[])
+        mm = internal.multi_modal_inputs
         self.assertNotIn('pixel_values', mm)
         self.assertIn('_cua_image_bytes', mm)
         self.assertIn('image_grid_thw', mm)
         self.assertIn('images_seqlens', mm)
-        self.assertEqual(len(mm['_cua_image_bytes']), 4)
+        for segment_mm, expected in ((mm, output.extra_fields['cua_image_bytes']),
+                                     (internal.extra_fields['cua_extra_segments'][0]['multi_modal_inputs'],
+                                      extras[0]['image_bytes'])):
+            self.assertEqual(segment_mm['_cua_image_bytes'].dtype, torch.uint8)
+            self.assertEqual(segment_mm['_cua_image_lengths'].tolist(), [len(blob) for blob in expected])
+            self.assertEqual(segment_mm['_cua_image_bytes'].numpy().tobytes(), b''.join(expected))
+
+        # Each dynamically dispatched episode is a separate DataProto before the trainer joins them.
+        from episode_grpo import compute_episode_grpo_advantage
+        from omegaconf import OmegaConf
+        from verl.trainer.ppo.core_algos import compute_policy_loss_vanilla
+
+        actor = OmegaConf.create(dict(clip_ratio=0.2, clip_ratio_low=0.2, clip_ratio_high=0.28, global_batch_info={}))
+        _, short = await self.run_fixture([{'finish': True, 'status': 'completed', 'reward': 0.0}])
+        short_internal = await worker._agent_loop_postprocess(short, validate=False, raw_prompt=[])
+        for first, second in ((short_internal, internal), (internal, short_internal)):
+            joined = DataProto.concat([worker._postprocess([row]) for row in (first, second)])
+            joined.non_tensor_batch['uid'] = np.array(['same-prompt'] * 2, dtype=object)
+            batch, metrics = expand_segments_and_pad(joined, pad_multiple=8, pad_token_id=worker.tokenizer.pad_token_id)
+            self.assertEqual(metrics['cua/padding_rows'], 5)
+            self.assertEqual(batch.batch['rm_scores'].sum().item(), 1.0)
+            batch.reorder(torch.arange(7, -1, -1))
+            batch.batch['token_level_rewards'] = batch.batch['rm_scores']
+            compute_episode_grpo_advantage(batch, 'episode_grpo')
+            for row, uid in enumerate(batch.non_tensor_batch['cua_episode_uid']):
+                advantage = batch.batch['advantages'][row]
+                mask = batch.batch['response_mask'][row].bool()
+                self.assertFalse(advantage[~mask].any())
+                if batch.non_tensor_batch['cua_is_padding'][row]:
+                    self.assertFalse(mask.any())
+                elif uid == internal.extra_fields['cua_episode_uid']:
+                    self.assertTrue((advantage[mask] > 0).all())
+                else:
+                    self.assertEqual(uid, short_internal.extra_fields['cua_episode_uid'])
+                    self.assertTrue((advantage[mask] < 0).all())
+            action_mask = batch.batch['response_mask'].bool()
+            old = batch.batch['rollout_log_probs']
+            current = old.detach().clone().requires_grad_()
+            loss, _ = compute_policy_loss_vanilla(old, current, batch.batch['advantages'], action_mask, config=actor)
+            loss.backward()
+            self.assertTrue(torch.isfinite(current.grad).all())
+            self.assertFalse(current.grad[~action_mask].any())
+            self.assertTrue((current.grad[action_mask] != 0).all())
+
+        # Exercise native grid processing and PNG encoding when original bytes are unavailable.
+        output.extra_fields.pop('cua_image_bytes')
+        with patch('verl_osworld_trainer.fast_image_grid_thw', return_value=None):
+            fallback = await worker._agent_loop_postprocess(output, validate=True, raw_prompt=[])
+        self.assertEqual(fallback.reward_score, 1.0)
+        self.assertNotIn('cua_extra_segments', fallback.extra_fields)
+        self.assertIsNone(fallback.multi_modal_data)
+        self.assertNotIn('cua_image_bytes', fallback.extra_fields)
 
         # Verify lazy materialization on a TensorDict containing both real and empty padding rows.
         td = TensorDict({'input_ids': torch.zeros(2, 4, dtype=torch.long)}, batch_size=[2])
-        tu.assign_non_tensor_stack(td, 'multi_modal_inputs', [mm, {}])
+        tu.assign_non_tensor_stack(td, 'multi_modal_inputs', [fallback.multi_modal_inputs, {}])
         mat = materialize_micro_batch_images(td, self.processor)
         extracted = extract_multi_modal_inputs(mat.get('multi_modal_inputs', []))
         self.assertIn('pixel_values', extracted)
         self.assertNotIn('_cua_image_bytes', extracted)
+        self.assertNotIn('_cua_image_lengths', extracted)
         self.assertEqual(len(extracted['image_grid_thw']), 4)
+        expected_pixels = self.processor.image_processor(images=output.multi_modal_data['images'],
+                                                        return_tensors='pt')['pixel_values']
+        torch.testing.assert_close(extracted['pixel_values'], expected_pixels)
 
         # Verify freeze_vision_module freezes visual params and prunes them from optimizer.
         class DummyVLM(torch.nn.Module):
@@ -375,21 +465,6 @@ class VerlDesktopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expanded.batch['rm_scores'][1].sum().item(), 1.0)
         self.assertEqual(expanded.batch['response_mask'][3].sum().item(), 0)
         self.assertEqual(expanded.batch['attention_mask'][3].sum().item(), 2)
-
-        # Verify validation postprocess restores episode reward and skips extra segments.
-        val_worker = object.__new__(OSWorldAgentLoopWorker)
-        val_seen = {}
-        async def fake_super_post(self_w, out, validate, **kwargs):
-            val_seen['reward'] = out.reward_score
-            val_seen['has_extra'] = 'cua_extra_segments' in out.extra_fields
-            return SimpleNamespace(multi_modal_data={'images': []}, extra_fields=dict(out.extra_fields))
-
-        with patch('verl_osworld_trainer.AgentLoopWorker._agent_loop_postprocess', fake_super_post):
-            val_out = await val_worker._agent_loop_postprocess(output, validate=True)
-        self.assertEqual(val_seen['reward'], 1.0)
-        self.assertFalse(val_seen['has_extra'])
-        self.assertIsNone(val_out.multi_modal_data)
-        self.assertNotIn('cua_image_bytes', val_out.extra_fields)
 
     async def test_start_session_with_retry_handles_transient_400(self):
         import aiohttp
