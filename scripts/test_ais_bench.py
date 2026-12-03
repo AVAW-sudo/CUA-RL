@@ -79,6 +79,17 @@ class BenchTest(unittest.TestCase):
                 training_report(root, '123')
             save(report, {'passed': True, 'final_checkpoint': str(ckpt)})
             model, names = hf_export(training_report(root, '123'))
+            failed = root / 'runs/ais-distributed-rl/job-122-abc'
+            failed.mkdir()
+            save(failed / 'trainer.json', {'report': str(report)})
+            save(failed / 'result.json', {'passed': False})
+            with self.assertRaisesRegex(ValueError, 'found 0'):
+                training_report(root, '122')
+            save(failed / 'result.json', {'passed': True})
+            save(report, {'passed': True, 'final_checkpoint': str(ckpt), 'distributed_run': receipt.name})
+            self.assertEqual(training_report(root, '123'), str(report))
+            with self.assertRaisesRegex(ValueError, 'found 0'):
+                training_report(root, '122')
             spec = local_model_spec(root, model, names)
             def stage(view):
                 return prepare_weights('reproduced-rl', spec['model_revision'], model, model,

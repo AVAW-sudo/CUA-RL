@@ -19,8 +19,15 @@ def training_report(root, job):
         raise ValueError('--training-job expects a numeric AIS training job ID')
     reports = set()
     for receipt in (root / 'runs/ais-distributed-rl').glob(f'job-{job}-*/trainer.json'):
+        # Older runs may point to a shared training.json overwritten by a successful retry.
+        result = receipt.with_name('result.json')
+        if result.is_file() and not json.loads(result.read_text()).get('passed'):
+            continue
         path = Path(json.loads(receipt.read_text())['report'])
-        if path.is_file() and json.loads(path.read_text()).get('passed'):
+        if not path.is_file():
+            continue
+        report = json.loads(path.read_text())
+        if report.get('passed') and report.get('distributed_run', receipt.parent.name) == receipt.parent.name:
             reports.add(path)
     if len(reports) != 1:
         raise ValueError(f'Expected one successful training report for job {job}, found {len(reports)}. '

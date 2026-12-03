@@ -270,18 +270,27 @@ def main(check_config=False):
         directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve()
     directory.chmod(0o755)
     report = directory / 'training.json'
+    attempt_report = Path(distributed) / 'training.json' if distributed else report
     result = dict(passed=False, backend='verl', algorithm=algo, stage='configuration', requested_desktop_slots=slots,
                   manifest=str(Path(os.environ['CUA_GRPO_TRAIN_INDICES']).with_name('reviewed.jsonl')))
-    save(report, result)
     if distributed:
-        save(Path(distributed) / 'trainer.json', {'report': str(report), 'config': str(directory / 'config.yaml')})
+        result['distributed_run'] = attempt_report.parent.name
+
+    def record_progress():
+        save(attempt_report, result)
+        if attempt_report != report:
+            save(report, result)
+
+    record_progress()
+    if distributed:
+        save(Path(distributed) / 'trainer.json', {'report': str(attempt_report), 'config': str(directory / 'config.yaml')})
     print(f'Native verl {algo} | {nodes} x {per_node} GPUs | {slots} desktops | {len(ids)} reviewed tasks | {directory}',
           flush=True)
     try:
         cfg = compose_job(directory, endpoint)
         result.update(stage='startup', training_batches=cfg.trainer.total_training_steps,
                       resume_mode=str(cfg.trainer.resume_mode))
-        save(report, result)
+        record_progress()
         runtime = get_ppo_ray_runtime_env()
         runtime['env_vars'].update(
             PYTHONPATH=os.environ['PYTHONPATH'],
@@ -293,7 +302,7 @@ def main(check_config=False):
         configure_tracking(ROOT, directory / 'wandb', {})
         os.environ['WANDB_ENTITY'] = 'wangjing07'
         result['stage'] = 'training'
-        save(report, result)
+        record_progress()
         if algo == 'turn-ppo':
             runner = OSWorldTurnTaskRunner()
         elif algo == 'grpo':
@@ -308,7 +317,7 @@ def main(check_config=False):
         result['error'] = f'{type(exc).__name__}: {exc}'
         raise
     finally:
-        save(report, result)
+        record_progress()
         ray.shutdown()
 
 
