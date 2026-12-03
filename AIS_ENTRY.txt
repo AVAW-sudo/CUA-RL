@@ -35,7 +35,8 @@
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo
 # 本轮 verl GRPO 和 Turn-PPO 共用 128 题（67 主练、26 组件、35 广覆盖），首个单步作业加 --smoke；加 --run-dir <目录> 支持断点自动续训。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo --backend verl
-# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt grpo --backend verl --run-dir /home/work/aigc_video_research/wangjing/CODE/CUA-RL/runs/ais/verl-grpo-128-main
+# 正式 128 题、16 桌面、25 批的 AIS Entry，可追加 --plan 预览。
+# bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/scripts/train_grpo_full.sh
 # Turn-PPO 正式训练：8 个单卡 rank，Rank 0 仅跑 controller/driver，Rank 1–7 承载桌面（默认 16 路，可设 CUA_RL_TOTAL_DESKTOPS=24）。
 # bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt turn-ppo
 # env CUA_RL_TOTAL_DESKTOPS=24 bash /home/work/aigc_video_research/wangjing/CODE/CUA-RL/AIS_ENTRY.txt turn-ppo
